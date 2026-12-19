@@ -192,6 +192,34 @@ router.post('/', (req, res) => {
   }
 });
 
+// One employee's schedule for a month (for per-person schedules / emails)
+router.get('/employee/:id', (req, res) => {
+  const month = req.query.month as string;
+  if (!month || !/^\d{4}-\d{2}$/.test(month)) {
+    return res.status(400).json({ error: 'month query param required (YYYY-MM)' });
+  }
+  const employee = db.prepare(
+    'SELECT id, name, email, role, employment_type, default_shift, target_hours_week, is_active FROM employees WHERE id = ?'
+  ).get(req.params.id);
+  if (!employee) {
+    return res.status(404).json({ error: 'Employee not found' });
+  }
+  const assignments = db.prepare(`
+    SELECT sa.id, sa.date, sa.shift_id, s.name AS shift_name, s.start_time, s.end_time,
+           sa.station_id, st.name AS station_name, st.abbr AS station_abbr
+    FROM schedule_assignments sa
+    JOIN shifts s ON sa.shift_id = s.id
+    LEFT JOIN stations st ON sa.station_id = st.id
+    WHERE sa.employee_id = ? AND sa.date LIKE ? || '%'
+    ORDER BY sa.date, sa.shift_id
+  `).all(req.params.id, month);
+  const timeOff = db.prepare(`
+    SELECT id, date, off_type, start_time, end_time, reason FROM time_off
+    WHERE employee_id = ? AND date LIKE ? || '%' ORDER BY date
+  `).all(req.params.id, month);
+  res.json({ employee, month, assignments, time_off: timeOff });
+});
+
 // Get warnings for current assignments
 router.get('/warnings', (req, res) => {
   const month = req.query.month as string;

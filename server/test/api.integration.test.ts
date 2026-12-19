@@ -60,11 +60,24 @@ describe('employees API', () => {
     assert.ok(!list.json.some((e: any) => e.id === c.json.id));
   });
 
-  it('stores an email address per employee', { todo: 'planned: no email column yet' }, async () => {
+  it('stores an email address per employee', async () => {
     const id = empId('Angie');
     const cur = (await api('GET', '/api/employees')).json.find((e: any) => e.id === id);
     const r = await api('PUT', `/api/employees/${id}`, { ...cur, email: 'angie@example.org' });
     assert.equal(r.json.email, 'angie@example.org');
+  });
+
+  it('validates email: rejects a malformed address, keeps it when omitted, clears it with ""', async () => {
+    const id = empId('Angie');
+    const cur = (await api('GET', '/api/employees')).json.find((e: any) => e.id === id);
+    const base = { name: cur.name, employment_type: cur.employment_type, target_hours_week: cur.target_hours_week, default_shift: cur.default_shift, role: cur.role };
+    assert.equal((await api('PUT', `/api/employees/${id}`, { ...base, email: 'not-an-email' })).status, 400);
+    await api('PUT', `/api/employees/${id}`, { ...base, email: 'angie@example.org' });
+    assert.equal((await api('PUT', `/api/employees/${id}`, base)).json.email, 'angie@example.org');
+    assert.equal((await api('PUT', `/api/employees/${id}`, { ...base, email: '' })).json.email, null);
+    const c = await api('POST', '/api/employees', { name: 'Mail Test', employment_type: 'per-diem', email: 'mail@example.org' });
+    assert.equal(c.json.email, 'mail@example.org');
+    await api('DELETE', `/api/employees/${c.json.id}`);
   });
 
   it('rejects a station weight outside 0–100', async () => {
@@ -135,6 +148,21 @@ describe('schedule API: swaps, per-person view, time-off conflicts', () => {
     assert.equal(cls.status, 201);
     const r = await api('POST', '/api/schedule/swap', { assignment_a: mlt.json.id, assignment_b: cls.json.id });
     assert.equal(r.status, 400); // Heather (MLT) can't take Blood Bank
+  });
+
+  it('GET /api/schedule/employee/:id returns that person\'s month with shift, station and time off', async () => {
+    const id = empId('Gaby');
+    const r = await api('GET', `/api/schedule/employee/${id}?month=2026-09`);
+    assert.equal(r.status, 200);
+    assert.equal(r.json.employee.id, id);
+    assert.ok('email' in r.json.employee);
+    const a = r.json.assignments.find((x: any) => x.date === '2026-09-15');
+    assert.ok(a, 'manual assignment on 2026-09-15 missing');
+    assert.equal(a.shift_name, 'AM');
+    assert.equal(a.station_abbr, 'HM');
+    assert.ok(a.start_time && a.end_time);
+    assert.ok(Array.isArray(r.json.time_off));
+    assert.equal((await api('GET', `/api/schedule/employee/${id}`)).status, 400);
   });
 
   it('time-off POST keeps existing assignments and lists them as conflicts', async () => {

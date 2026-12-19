@@ -4,12 +4,20 @@ import db from '../db/connection.js';
 
 const router: IRouter = Router();
 
+// Optional email: '' or null clears it (stored as NULL); anything else must be a valid address.
+const emailSchema = z.union([
+  z.null(),
+  z.string().trim().max(254).refine(v => v === '' || z.string().email().safeParse(v).success, 'Invalid email address'),
+]).transform(v => (v ? v : null));
+
 const employeeSchema = z.object({
   name: z.string().min(1),
   employment_type: z.enum(['full-time', 'part-time', 'per-diem']),
   target_hours_week: z.number().min(0).default(40),
   default_shift: z.enum(['am', 'pm', 'night', 'floater']).default('floater'),
   role: z.enum(['cls', 'mlt', 'admin']).default('cls'),
+  // undefined = not sent (PUT keeps the stored value); null/'' = clear
+  email: emailSchema.optional(),
 });
 
 // List all active employees (include their constraints and station qualifications)
@@ -53,10 +61,10 @@ router.post('/', (req, res) => {
     return res.status(400).json({ error: parsed.error.flatten() });
   }
 
-  const { name, employment_type, target_hours_week, default_shift, role } = parsed.data;
+  const { name, employment_type, target_hours_week, default_shift, role, email } = parsed.data;
   const result = db.prepare(
-    'INSERT INTO employees (name, employment_type, target_hours_week, default_shift, role) VALUES (?, ?, ?, ?, ?)'
-  ).run(name, employment_type, target_hours_week, default_shift, role);
+    'INSERT INTO employees (name, employment_type, target_hours_week, default_shift, role, email) VALUES (?, ?, ?, ?, ?, ?)'
+  ).run(name, employment_type, target_hours_week, default_shift, role, email ?? null);
 
   const employee = db.prepare('SELECT * FROM employees WHERE id = ?').get(result.lastInsertRowid);
   res.status(201).json({ ...employee as any, constraints: [] });
@@ -69,10 +77,15 @@ router.put('/:id', (req, res) => {
     return res.status(400).json({ error: parsed.error.flatten() });
   }
 
-  const { name, employment_type, target_hours_week, default_shift, role } = parsed.data;
-  const result = db.prepare(
-    'UPDATE employees SET name = ?, employment_type = ?, target_hours_week = ?, default_shift = ?, role = ? WHERE id = ? AND is_active = 1'
-  ).run(name, employment_type, target_hours_week, default_shift, role, req.params.id);
+  const { name, employment_type, target_hours_week, default_shift, role, email } = parsed.data;
+  // Only touch email when the client sent the field, so older clients don't wipe it
+  const result = email === undefined
+    ? db.prepare(
+      'UPDATE employees SET name = ?, employment_type = ?, target_hours_week = ?, default_shift = ?, role = ? WHERE id = ? AND is_active = 1'
+    ).run(name, employment_type, target_hours_week, default_shift, role, req.params.id)
+    : db.prepare(
+      'UPDATE employees SET name = ?, employment_type = ?, target_hours_week = ?, default_shift = ?, role = ?, email = ? WHERE id = ? AND is_active = 1'
+    ).run(name, employment_type, target_hours_week, default_shift, role, email, req.params.id);
 
   if (result.changes === 0) {
     return res.status(404).json({ error: 'Employee not found' });
