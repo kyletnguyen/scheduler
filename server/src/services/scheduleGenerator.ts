@@ -108,21 +108,56 @@ function getShiftHours(shift: Shift): number {
   return hours;
 }
 
+// All date math is done in UTC so results don't depend on the host timezone.
+function utcMs(dateStr: string): number {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  return Date.UTC(y, m - 1, d);
+}
+
 function getDow(dateStr: string): number {
-  return new Date(dateStr + 'T00:00:00').getDay();
+  return new Date(utcMs(dateStr)).getUTCDay();
 }
 
 function addDays(dateStr: string, n: number): string {
-  const d = new Date(dateStr + 'T00:00:00');
-  d.setDate(d.getDate() + n);
-  return d.toISOString().split('T')[0];
+  return new Date(utcMs(dateStr) + n * 864e5).toISOString().slice(0, 10);
 }
 
 /** Sun-Sat week number: returns the Sunday date string for the week containing dateStr. */
 function weekId(dateStr: string): string {
-  const d = new Date(dateStr + 'T00:00:00');
-  d.setDate(d.getDate() - d.getDay()); // roll back to Sunday
-  return d.toISOString().split('T')[0];
+  return addDays(dateStr, -getDow(dateStr));
+}
+
+/**
+ * Weekend rotations (A/B alternation, swing patterns, supervisor round-robin) are anchored
+ * to this fixed Saturday so they continue seamlessly across month boundaries.
+ */
+const WEEKEND_REFERENCE_SAT = '2026-01-03';
+
+/** Whole weeks between the reference Saturday and `sat` (negative before the reference). */
+function weekendIndex(sat: string): number {
+  return Math.round((utcMs(sat) - utcMs(WEEKEND_REFERENCE_SAT)) / (7 * 864e5));
+}
+
+function mod(n: number, m: number): number {
+  return ((n % m) + m) % m;
+}
+
+/** Deterministic PRNG (mulberry32) so identical inputs give identical schedules. */
+function makeRng(seed: string | number): () => number {
+  // FNV-1a hash of the seed string → 32-bit state
+  let h = 2166136261 >>> 0;
+  for (const ch of String(seed)) {
+    h ^= ch.charCodeAt(0);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  let a = h || 0x9e3779b9;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }
 
 /** Get the Saturday date for the weekend containing this date (Sat or Sun). */
@@ -181,6 +216,15 @@ function isCustomBlocked(empId: number, dateStr: string, constraintMap: Map<numb
   return false;
 }
 
+/** max_consecutive_days constraint (smallest if several); null when unset/invalid. */
+function getMaxConsecutiveDays(empId: number, constraintMap: Map<number, Constraint[]>): number | null {
+  const vals = getConstraints(empId, constraintMap)
+    .filter(c => c.rule_type === 'max_consecutive_days')
+    .map(c => Number(c.rule_value))
+    .filter(n => Number.isFinite(n) && n >= 1);
+  return vals.length ? Math.min(...vals) : null;
+}
+
 function getRequiredShifts(empId: number, constraintMap: Map<number, Constraint[]>): Map<string, string> {
   const result = new Map<string, string>();
   for (const c of getConstraints(empId, constraintMap).filter(c => c.rule_type === 'required_shift')) {
@@ -211,10 +255,54 @@ function getRequiredShifts(empId: number, constraintMap: Map<number, Constraint[
 //
 // ═══════════════════════════════════════════════════════════════
 
+/**
+ * How an employee's ON weekends are chosen. Alternation and supervisor rotation are
+ * anchored to WEEKEND_REFERENCE_SAT, so a person's pattern carries across month boundaries.
+ */
+type WeekendPlan =
+  | { kind: 'none' }
+  | { kind: 'all' }
+  | { kind: 'alternating'; groupA: boolean }               // ON when weekendIndex parity matches the group
+  | { kind: 'rotation'; index: number; size: number }       // supervisors: ON every `size`-th weekend
+  | { kind: 'once_a_month'; offset: number };               // legacy per-month pick (non-supervisors)
+
+function determineOnWeekends(
+  allSats: string[],        // every Saturday in the planning window (may extend past the month)
+  monthSats: string[],      // Saturdays that fall inside the month (for once_a_month)
+  plan: WeekendPlan,
+): Set<string> {
+  switch (plan.kind) {
+    case 'none': return new Set();
+    case 'all': return new Set(allSats);
+    case 'once_a_month':
+      if (monthSats.length === 0) return new Set();
+      return new Set([monthSats[plan.offset % monthSats.length]]);
+    case 'rotation':
+      return new Set(allSats.filter(s => mod(weekendIndex(s), plan.size) === plan.index));
+    case 'alternating':
+      return new Set(allSats.filter(s => mod(weekendIndex(s), 2) === (plan.groupA ? 0 : 1)));
+  }
+}
+
+/** Is this ON weekend a Pattern A weekend (off Thu+Mon) rather than Pattern B (off Fri+Tue)? */
+function swingPatternIsA(sat: string, plan: WeekendPlan, onSorted: string[]): boolean {
+  if (plan.kind === 'alternating') {
+    // ON weekends are every 2nd weekend; alternate the pattern on every ON weekend.
+    // Group A starts with Pattern A, Group B with Pattern B (opposite, so Thu and Fri stay covered).
+    const onIdxEven = mod(Math.floor(weekendIndex(sat) / 2), 2) === 0;
+    return onIdxEven === plan.groupA;
+  }
+  if (plan.kind === 'rotation') {
+    return mod(Math.floor(weekendIndex(sat) / plan.size), 2) === 0;
+  }
+  // once_a_month / other: alternate across the person's own ON weekends
+  return onSorted.indexOf(sat) % 2 === 0;
+}
+
 function computeSwingOffDays(
   weekendSats: string[],
   onWeekendSet: Set<string>,
-  startPatternA: boolean, // Group A = true, Group B = false
+  plan: WeekendPlan,
   fixedPattern?: { before: string; after: string } | null, // override: fixed off-day pattern
 ): Set<string> {
   const offDays = new Set<string>();
@@ -233,17 +321,11 @@ function computeSwingOffDays(
     return isPatternA ? 2 : 3; // A=Mon, B=Tue
   };
 
-  // Sort on-weekends to alternate pattern per employee's ON-weekends
   const onWeekendsSorted = weekendSats.filter(s => onWeekendSet.has(s));
-  const onWeekendPatterns = new Map<string, boolean>(); // true = Pattern A
-  for (let i = 0; i < onWeekendsSorted.length; i++) {
-    // Alternate: 1st ON = start pattern, 2nd ON = opposite, etc.
-    onWeekendPatterns.set(onWeekendsSorted[i], startPatternA ? (i % 2 === 0) : (i % 2 === 1));
-  }
 
   for (const sat of weekendSats) {
     if (onWeekendSet.has(sat)) {
-      const isPatternA = onWeekendPatterns.get(sat)!;
+      const isPatternA = swingPatternIsA(sat, plan, onWeekendsSorted);
       const bOff = beforeOffset(fixedPattern?.before, isPatternA);
       const aOff = afterOffset(fixedPattern?.after, isPatternA);
       offDays.add(addDays(sat, bOff));
@@ -258,29 +340,37 @@ function computeSwingOffDays(
   return offDays;
 }
 
-function determineOnWeekends(
-  weekendSats: string[],
-  weekendAvail: string,
-  groupIndex: number, // employee's index within the alternating group
-  onceMonthlyOffset: number = 0, // stagger once_a_month employees across different weekends
-): Set<string> {
-  if (weekendAvail === 'none') return new Set();
-  if (weekendAvail === 'all') return new Set(weekendSats);
-  if (weekendAvail === 'once_a_month') {
-    if (weekendSats.length === 0) return new Set();
-    // Spread once-a-month employees across different weekends
-    const idx = onceMonthlyOffset % weekendSats.length;
-    return new Set([weekendSats[idx]]);
-  }
+/**
+ * Resolve every employee's WeekendPlan. Supervisors (role 'admin') whose weekend availability
+ * isn't 'none' share a round-robin: exactly one of them is ON each weekend, each one every
+ * N-th weekend (N = number of such supervisors), counted from WEEKEND_REFERENCE_SAT.
+ */
+function buildWeekendPlans(
+  employees: Employee[],
+  constraintMap: Map<number, Constraint[]>,
+): Map<number, WeekendPlan> {
+  const plans = new Map<number, WeekendPlan>();
+  const supervisors = employees
+    .filter(e => e.role === 'admin' && getWeekendAvailability(e.id, constraintMap) !== 'none')
+    .sort((a, b) => a.id - b.id);
+  supervisors.forEach((e, i) => plans.set(e.id, { kind: 'rotation', index: i, size: supervisors.length }));
 
-  // 'alternating' — stagger into two groups
-  const startsOn = groupIndex % 2 === 0; // Group A: on even weekends, Group B: on odd
-  const result = new Set<string>();
-  for (let i = 0; i < weekendSats.length; i++) {
-    const isOn = startsOn ? (i % 2 === 0) : (i % 2 === 1);
-    if (isOn) result.add(weekendSats[i]);
+  // Alternating: explicit A/B groups are respected; 'auto' employees alternate A/B by position.
+  let autoIndex = 0;
+  let onceMonthlyIndex = 0;
+  for (const emp of employees) {
+    if (plans.has(emp.id)) continue;
+    const avail = getWeekendAvailability(emp.id, constraintMap);
+    if (avail === 'none') plans.set(emp.id, { kind: 'none' });
+    else if (avail === 'all') plans.set(emp.id, { kind: 'all' });
+    else if (avail === 'once_a_month') plans.set(emp.id, { kind: 'once_a_month', offset: onceMonthlyIndex++ });
+    else {
+      const group = getWeekendGroup(emp.id, constraintMap);
+      const groupA = group === 'A' ? true : group === 'B' ? false : autoIndex++ % 2 === 0;
+      plans.set(emp.id, { kind: 'alternating', groupA });
+    }
   }
-  return result;
+  return plans;
 }
 
 // ─── Analyze existing schedule for warnings ───
@@ -588,11 +678,17 @@ export function analyzeSchedule(month: string): { warnings: string[] } {
 
 // ─── Main Generator ───
 
-export function generateSchedule(month: string): { assignments: Assignment[]; warnings: string[] } {
+export interface GenerateOptions {
+  /** PRNG seed for the multi-pass optimizer. Defaults to the month string, so output is reproducible. */
+  seed?: string | number;
+}
+
+export function generateSchedule(month: string, options: GenerateOptions = {}): { assignments: Assignment[]; warnings: string[] } {
   const warnings: string[] = [];
+  const random = makeRng(options.seed ?? month);
 
   // ─── Load data ───
-  const employees = db.prepare('SELECT * FROM employees WHERE is_active = 1').all() as Employee[];
+  const employees = db.prepare('SELECT * FROM employees WHERE is_active = 1 ORDER BY id').all() as Employee[];
   const shifts = db.prepare('SELECT * FROM shifts ORDER BY id').all() as Shift[];
   const allConstraints = db.prepare(
     'SELECT * FROM employee_constraints WHERE employee_id IN (SELECT id FROM employees WHERE is_active = 1)'
@@ -648,16 +744,32 @@ export function generateSchedule(month: string): { assignments: Assignment[]; wa
 
   // ─── Date setup ───
   const [year, mon] = month.split('-').map(Number);
-  const daysInMonth = new Date(year, mon, 0).getDate();
+  const daysInMonth = new Date(Date.UTC(year, mon, 0)).getUTCDate();
   const dates: string[] = [];
   for (let d = 1; d <= daysInMonth; d++) {
     dates.push(`${month}-${String(d).padStart(2, '0')}`);
   }
+  const dateSet = new Set(dates);
+  const inMonth = (d: string) => dateSet.has(d);
 
-  // Find all unique weekend Saturdays that fall within this month
+  // Every weekend that touches this month, including a partial one at either edge:
+  // a month starting on Sunday includes the prior month's Saturday (only Sunday is staffed
+  // here), and a month ending on Saturday includes that Saturday (only Saturday is staffed).
   const weekendSats = [...new Set(
     dates.filter(d => getDow(d) === 0 || getDow(d) === 6).map(weekendSat)
-  )].filter(sat => sat >= dates[0] && sat <= dates[dates.length - 1]).sort();
+  )].sort();
+  /** The in-month days of the weekend that starts on `sat`. */
+  const weekendDaysInMonth = (sat: string) => [sat, addDays(sat, 1)].filter(inMonth);
+  // Saturdays strictly inside the month (used by the legacy once_a_month rule)
+  const monthSats = weekendSats.filter(inMonth);
+  // Planning window for swing off-days: one extra weekend each side, so the Thu/Fri before
+  // next month's first ON weekend and the Mon/Tue after last month's final ON weekend are
+  // honoured inside this month.
+  const planSats: string[] = [];
+  for (let s = addDays(weekendSats[0] ?? weekendSat(addDays(dates[0], 6 - getDow(dates[0]))), -7);
+       s <= addDays(dates[dates.length - 1], 7); s = addDays(s, 7)) {
+    planSats.push(s);
+  }
 
   // ─── Employee classification ───
   // Supervisors are scheduled like regular employees but get "Admin" station by default
@@ -665,42 +777,15 @@ export function generateSchedule(month: string): { assignments: Assignment[]; wa
   const regularEmployees = employees.filter(e => e.employment_type !== 'per-diem');
   const perDiemEmployees = employees.filter(e => e.employment_type === 'per-diem');
 
-  // Build alternating employee list for staggering.
-  // Employees with explicit weekend_group (A or B) are placed first so their
-  // choice is respected; auto employees fill in remaining slots.
-  const alternatingEmployees = employees.filter(e => getWeekendAvailability(e.id, constraintMap) === 'alternating');
-
-  // Resolve each alternating employee's effective group (A=even index, B=odd index)
-  const empGroupMap = new Map<number, boolean>(); // true = group A
-  let autoIndex = 0;
-  for (const emp of alternatingEmployees) {
-    const group = getWeekendGroup(emp.id, constraintMap);
-    if (group === 'A') {
-      empGroupMap.set(emp.id, true);
-    } else if (group === 'B') {
-      empGroupMap.set(emp.id, false);
-    } else {
-      // Auto — assign alternating A/B based on position among auto employees
-      empGroupMap.set(emp.id, autoIndex % 2 === 0);
-      autoIndex++;
-    }
-  }
-
   // ─── Pre-compute: weekend on/off + swing off-days for every employee ───
+  const weekendPlans = buildWeekendPlans(employees, constraintMap);
   const employeeOnWeekends = new Map<number, Set<string>>();
   const employeeOffDays = new Map<number, Set<string>>();
 
-  // Stagger once_a_month employees across different weekends
-  const onceMonthlyEmployees = employees.filter(e => getWeekendAvailability(e.id, constraintMap) === 'once_a_month');
-
   for (const emp of employees) {
     const weekendAvail = getWeekendAvailability(emp.id, constraintMap);
-    const isGroupA = empGroupMap.get(emp.id) ?? true;
-    const groupIndex = isGroupA ? 0 : 1;
-
-    // For once_a_month, each employee gets a different weekend
-    const monthlyOffset = weekendAvail === 'once_a_month' ? onceMonthlyEmployees.indexOf(emp) : 0;
-    const onWeekends = determineOnWeekends(weekendSats, weekendAvail, groupIndex, monthlyOffset);
+    const plan = weekendPlans.get(emp.id)!;
+    const onWeekends = determineOnWeekends(planSats, monthSats, plan);
     employeeOnWeekends.set(emp.id, onWeekends);
 
     // Compute swing off-days for full-time/part-time employees only.
@@ -718,7 +803,7 @@ export function generateSchedule(month: string): { assignments: Assignment[]; wa
       employeeOffDays.set(emp.id, new Set());
     } else {
       const fixedPattern = getWeekendOffPattern(emp.id, constraintMap);
-      const offDays = computeSwingOffDays(weekendSats, onWeekends, isGroupA, fixedPattern);
+      const offDays = computeSwingOffDays(planSats, onWeekends, plan, fixedPattern);
       employeeOffDays.set(emp.id, offDays);
     }
   }
@@ -728,35 +813,84 @@ export function generateSchedule(month: string): { assignments: Assignment[]; wa
   const weekHours = new Map<string, number>(); // "empId-week" -> hours
   const assignedDates = new Map<number, Set<string>>();
   for (const emp of employees) assignedDates.set(emp.id, new Set());
-
-  function assign(empId: number, shiftId: number, dateStr: string) {
-    result.push({ employee_id: empId, shift_id: shiftId, date: dateStr, station_id: null });
-    const shift = shifts.find(s => s.id === shiftId)!;
-    const key = `${empId}-${weekId(dateStr)}`;
-    weekHours.set(key, (weekHours.get(key) ?? 0) + getShiftHours(shift));
-    assignedDates.get(empId)!.add(dateStr);
-
-    // Track admin and MLT weekend assignments
-    const dow = getDow(dateStr);
-    if (dow === 0 || dow === 6) {
-      const emp = employees.find(e => e.id === empId);
-      if (emp?.role === 'admin') {
-        adminWeekendCount.set(dateStr, (adminWeekendCount.get(dateStr) ?? 0) + 1);
-      }
-      if (emp?.role === 'mlt') {
-        mltWeekendCount.set(dateStr, (mltWeekendCount.get(dateStr) ?? 0) + 1);
-      }
-    }
-  }
-
-  function getHours(empId: number, dateStr: string): number {
-    return weekHours.get(`${empId}-${weekId(dateStr)}`) ?? 0;
-  }
+  const empById = new Map(employees.map(e => [e.id, e]));
+  const shiftById = new Map(shifts.map(s => [s.id, s]));
 
   // Track admin assignments per weekend day — only 1 admin per weekend day
   const adminWeekendCount = new Map<string, number>(); // date -> count of admins assigned
   // Track MLT assignments per weekend day — max 2 MLTs per weekend day
   const mltWeekendCount = new Map<string, number>(); // date -> count of MLTs assigned
+
+  function trackWeekend(empId: number, dateStr: string, delta: number) {
+    const dow = getDow(dateStr);
+    if (dow !== 0 && dow !== 6) return;
+    const role = empById.get(empId)?.role;
+    if (role === 'admin') adminWeekendCount.set(dateStr, (adminWeekendCount.get(dateStr) ?? 0) + delta);
+    if (role === 'mlt') mltWeekendCount.set(dateStr, (mltWeekendCount.get(dateStr) ?? 0) + delta);
+  }
+
+  function assign(empId: number, shiftId: number, dateStr: string, stationId: number | null = null): Assignment {
+    const a: Assignment = { employee_id: empId, shift_id: shiftId, date: dateStr, station_id: stationId };
+    result.push(a);
+    const shift = shiftById.get(shiftId)!;
+    const key = `${empId}-${weekId(dateStr)}`;
+    weekHours.set(key, (weekHours.get(key) ?? 0) + getShiftHours(shift));
+    assignedDates.get(empId)!.add(dateStr);
+    trackWeekend(empId, dateStr, +1);
+    return a;
+  }
+
+  /** Reverse of assign(): drops the assignment and its hours/date/weekend bookkeeping. */
+  function unassign(a: Assignment) {
+    const idx = result.indexOf(a);
+    if (idx >= 0) result.splice(idx, 1);
+    const shift = shiftById.get(a.shift_id);
+    const key = `${a.employee_id}-${weekId(a.date)}`;
+    if (shift) weekHours.set(key, Math.max(0, (weekHours.get(key) ?? 0) - getShiftHours(shift)));
+    assignedDates.get(a.employee_id)?.delete(a.date);
+    trackWeekend(a.employee_id, a.date, -1);
+  }
+
+  /** Assignments that already existed in the DB and must be kept as-is (generate without clear). */
+  const fixedAssignments = new Set<Assignment>();
+  const isFixed = (a: Assignment) => fixedAssignments.has(a);
+
+  function getHours(empId: number, dateStr: string): number {
+    return weekHours.get(`${empId}-${weekId(dateStr)}`) ?? 0;
+  }
+
+  /** Weekly day cap from target hours (8h days). Infinity when no target is set. */
+  const targetDaysFor = (emp: Employee) => (emp.target_hours_week > 0 ? Math.round(emp.target_hours_week / 8) : Infinity);
+
+  /**
+   * Days already "used" in the Sun–Sat week containing dateStr: worked days plus full-day PTO.
+   * A PTO day counts toward the weekly target, so a 5-day person with one PTO day works 4.
+   */
+  function weekDaysUsed(empId: number, dateStr: string): number {
+    const wk = weekId(dateStr);
+    let n = 0;
+    for (let i = 0; i < 7; i++) {
+      const d = addDays(wk, i);
+      if (!inMonth(d)) continue;
+      if (assignedDates.get(empId)!.has(d) || timeOffSet.has(`${empId}-${d}`)) n++;
+    }
+    return n;
+  }
+
+  /** Would working all of `newDates` create a run longer than the employee's max_consecutive_days? */
+  function exceedsConsecutive(empId: number, newDates: string[]): boolean {
+    const max = getMaxConsecutiveDays(empId, constraintMap);
+    if (max === null) return false;
+    const worked = assignedDates.get(empId)!;
+    const has = (d: string) => worked.has(d) || newDates.includes(d);
+    for (const d of newDates) {
+      let run = 1;
+      for (let p = addDays(d, -1); has(p); p = addDays(p, -1)) run++;
+      for (let n = addDays(d, 1); has(n); n = addDays(n, 1)) run++;
+      if (run > max) return true;
+    }
+    return false;
+  }
 
   function canWorkDate(empId: number, dateStr: string): boolean {
     if (timeOffSet.has(`${empId}-${dateStr}`)) return false;
@@ -766,7 +900,9 @@ export function generateSchedule(month: string): { assignments: Assignment[]; wa
     const dow = getDow(dateStr);
     if (dow === 0 || dow === 6) {
       const sat = weekendSat(dateStr);
-      const emp = employees.find(e => e.id === empId);
+      const emp = empById.get(empId);
+      // 'none' is a hard rule for everyone
+      if (getWeekendAvailability(empId, constraintMap) === 'none') return false;
       // Per-diem: alternating is a preference, not a hard block — they can fill any weekend if needed
       if (!employeeOnWeekends.get(empId)?.has(sat)) {
         if (emp?.employment_type !== 'per-diem') return false;
@@ -783,6 +919,7 @@ export function generateSchedule(month: string): { assignments: Assignment[]; wa
     }
 
     if (employeeOffDays.get(empId)?.has(dateStr)) return false;
+    if (exceedsConsecutive(empId, [dateStr])) return false;
     return true;
   }
 
@@ -803,10 +940,11 @@ export function generateSchedule(month: string): { assignments: Assignment[]; wa
     }
 
     const requiredShifts = getRequiredShifts(emp.id, constraintMap);
-    const targetDays = emp.target_hours_week > 0 ? Math.round(emp.target_hours_week / 8) : Infinity;
+    const targetDays = targetDaysFor(emp);
 
     // Step 1: Assign required shifts first (always override)
     for (const dateStr of dates) {
+      if (assignedDates.get(emp.id)!.has(dateStr)) continue; // pre-existing (fixed) assignment
       const reqShiftName = requiredShifts.get(dateStr);
       if (reqShiftName) {
         const reqShift = shifts.find(s => s.name.toLowerCase() === reqShiftName);
@@ -815,27 +953,18 @@ export function generateSchedule(month: string): { assignments: Assignment[]; wa
     }
 
     // Step 2: Assign ON-weekend pairs (Sat+Sun together) before weekdays
-    // Weekends always come as a pair — if you work the weekend, you work both days
+    // Weekends always come as a pair — if you work the weekend, you work both days.
+    // At a month edge only the in-month half of the weekend is scheduled here.
     const onWeekends = employeeOnWeekends.get(emp.id)!;
     for (const sat of weekendSats) {
       if (!onWeekends.has(sat)) continue;
-      const sun = addDays(sat, 1);
-      const satInMonth = dates.includes(sat) && canWorkDate(emp.id, sat) && !assignedDates.get(emp.id)!.has(sat);
-      const sunInMonth = dates.includes(sun) && canWorkDate(emp.id, sun) && !assignedDates.get(emp.id)!.has(sun);
-
-      if (satInMonth && sunInMonth) {
-        // Check both days fit within their respective week caps
-        const satWk = weekId(sat);
-        const sunWk = weekId(sun);
-        const satWkDays = dates.filter(d => weekId(d) === satWk && assignedDates.get(emp.id)!.has(d)).length;
-        const sunWkDays = dates.filter(d => weekId(d) === sunWk && assignedDates.get(emp.id)!.has(d)).length;
-
-        if ((targetDays === Infinity || satWkDays < targetDays) &&
-            (targetDays === Infinity || sunWkDays < targetDays)) {
-          assign(emp.id, empShift.id, sat);
-          assign(emp.id, empShift.id, sun);
-        }
-      }
+      const days = weekendDaysInMonth(sat).filter(d => !assignedDates.get(emp.id)!.has(d));
+      if (days.length === 0) continue;
+      if (!days.every(d => canWorkDate(emp.id, d))) continue;
+      if (exceedsConsecutive(emp.id, days)) continue;
+      // Check each day fits within its week cap (Sat and Sun are in different Sun–Sat weeks)
+      if (!days.every(d => weekDaysUsed(emp.id, d) < targetDays)) continue;
+      for (const d of days) assign(emp.id, empShift.id, d);
     }
 
     // Step 3: Fill remaining weekday slots up to target
@@ -847,14 +976,37 @@ export function generateSchedule(month: string): { assignments: Assignment[]; wa
       const dow = getDow(dateStr);
       if (dow === 0 || dow === 6) continue;
 
-      // Respect weekly day cap
-      if (targetDays < Infinity) {
-        const wk = weekId(dateStr);
-        const wkDays = dates.filter(d => weekId(d) === wk && assignedDates.get(emp.id)!.has(d)).length;
-        if (wkDays >= targetDays) continue;
-      }
+      // Respect weekly day cap (PTO days count toward it)
+      if (weekDaysUsed(emp.id, dateStr) >= targetDays) continue;
 
       assign(emp.id, empShift.id, dateStr);
+    }
+  }
+
+  // ── Supervisor weekend backstop ──
+  // The rotation puts exactly one supervisor on each weekend. If that person can't work a
+  // weekend day (PTO, block), pull another supervisor in for that day so it isn't left
+  // without one. Prefer whoever's last rotation weekend is furthest away.
+  {
+    const supervisors = regularEmployees.filter(e => weekendPlans.get(e.id)?.kind === 'rotation');
+    for (const sat of weekendSats) {
+      for (const d of weekendDaysInMonth(sat)) {
+        if ((adminWeekendCount.get(d) ?? 0) > 0) continue;
+        const cands = supervisors.filter(e => {
+          if (assignedDates.get(e.id)!.has(d)) return false;
+          if (timeOffSet.has(`${e.id}-${d}`) || getBlockedDays(e.id, constraintMap).has(getDow(d))) return false;
+          if (isCustomBlocked(e.id, d, constraintMap) || exceedsConsecutive(e.id, [d])) return false;
+          return weekDaysUsed(e.id, d) < targetDaysFor(e);
+        });
+        if (cands.length === 0) continue;
+        const dist = (e: Employee) => {
+          const plan = weekendPlans.get(e.id) as { index: number; size: number };
+          return mod(plan.index - weekendIndex(sat), plan.size) || plan.size;
+        };
+        cands.sort((a, b) => dist(b) - dist(a) || a.id - b.id);
+        const shift = shifts.find(s => s.name.toLowerCase() === cands[0].default_shift) ?? shifts[0];
+        assign(cands[0].id, shift.id, d);
+      }
     }
   }
 
@@ -878,13 +1030,8 @@ export function generateSchedule(month: string): { assignments: Assignment[]; wa
         const allowed = getAllowedShifts(f.id, constraintMap);
         if (allowed && !allowed.has(shift.name.toLowerCase())) return false;
 
-        // Day cap (target_hours / 8 = max days per week)
-        if (f.target_hours_week > 0) {
-          const maxDays = Math.round(f.target_hours_week / 8);
-          const wk = weekId(dateStr);
-          const wkDays = dates.filter(d => weekId(d) === wk && assignedDates.get(f.id)!.has(d)).length;
-          if (wkDays >= maxDays) return false;
-        }
+        // Day cap (target_hours / 8 = max days per week; PTO days count)
+        if (weekDaysUsed(f.id, dateStr) >= targetDaysFor(f)) return false;
 
         return true;
       });
@@ -920,7 +1067,7 @@ export function generateSchedule(month: string): { assignments: Assignment[]; wa
   for (const emp of [...regularEmployees, ...perDiemEmployees]) {
     if (emp.target_hours_week <= 0) continue;
 
-    const targetDays = Math.round(emp.target_hours_week / 8);
+    const targetDays = targetDaysFor(emp);
 
     // Determine which shift to use
     let empShift: Shift | undefined;
@@ -954,38 +1101,23 @@ export function generateSchedule(month: string): { assignments: Assignment[]; wa
       const onWeekends = employeeOnWeekends.get(emp.id)!;
       for (const sat of weekendSats) {
         if (!onWeekends.has(sat)) continue;
-        const sun = addDays(sat, 1);
-        const satInMonth = dates.includes(sat);
-        const sunInMonth = dates.includes(sun);
-        if (!satInMonth && !sunInMonth) continue;
-
-        // Check the week containing Saturday — does it have room?
-        const satWeek = weekId(sat);
-        const satWkDates = dates.filter(d => weekId(d) === satWeek);
-        const satWkAssigned = satWkDates.filter(d => assignedDates.get(emp.id)!.has(d)).length;
-
-        // Sunday is in the next week (Sun starts a new Sun-Sat week)
-        const sunWeek = weekId(sun);
-        const sunWkDates = dates.filter(d => weekId(d) === sunWeek);
-        const sunWkAssigned = sunWkDates.filter(d => assignedDates.get(emp.id)!.has(d)).length;
-
-        // Only assign if both days fit in their respective weeks AND pass availability checks
-        if (satInMonth && canWorkDate(emp.id, sat) && satWkAssigned < targetDays &&
-            sunInMonth && canWorkDate(emp.id, sun) && sunWkAssigned < targetDays) {
-          const satShift = resolveShift(sat);
-          const sunShift = resolveShift(sun);
-          if (satShift && sunShift) {
-            assign(emp.id, satShift.id, sat);
-            assign(emp.id, sunShift.id, sun);
-          }
-        }
+        // In-month days of this weekend (one day at a month edge)
+        const days = weekendDaysInMonth(sat).filter(d => !assignedDates.get(emp.id)!.has(d));
+        if (days.length === 0) continue;
+        // Only assign if every day fits its (Sun–Sat) week AND passes availability checks
+        if (!days.every(d => canWorkDate(emp.id, d) && weekDaysUsed(emp.id, d) < targetDays)) continue;
+        if (exceedsConsecutive(emp.id, days)) continue;
+        const dayShifts = days.map(d => resolveShift(d));
+        if (dayShifts.some(sh => !sh)) continue;
+        days.forEach((d, i) => assign(emp.id, dayShifts[i]!.id, d));
       }
     }
 
     // Fill remaining target days per week with weekdays
     for (const wk of weekNumbers) {
       const wkDates = dates.filter(d => weekId(d) === wk);
-      let assigned = wkDates.filter(d => assignedDates.get(emp.id)!.has(d)).length;
+      // Worked days + full-day PTO (PTO counts toward the weekly target)
+      let assigned = weekDaysUsed(emp.id, wkDates[0]);
 
       if (assigned >= targetDays) continue;
 
@@ -1014,6 +1146,7 @@ export function generateSchedule(month: string): { assignments: Assignment[]; wa
 
       for (const dateStr of available) {
         if (assigned >= targetDays) break;
+        if (!canWorkDate(emp.id, dateStr)) continue; // re-check: earlier picks may now break max_consecutive_days
         const shiftToUse = resolveShift(dateStr);
         if (!shiftToUse) continue;
         assign(emp.id, shiftToUse.id, dateStr);
@@ -1035,7 +1168,7 @@ export function generateSchedule(month: string): { assignments: Assignment[]; wa
   const shuffle = <T>(arr: T[]): T[] => {
     const a = [...arr];
     for (let i = a.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
+      const j = Math.floor(random() * (i + 1));
       [a[i], a[j]] = [a[j], a[i]];
     }
     return a;
@@ -1254,7 +1387,7 @@ export function generateSchedule(month: string): { assignments: Assignment[]; wa
         const diff = bbWeightFrac(b.employee_id) - bbWeightFrac(a.employee_id);
         if (Math.abs(diff) > 0.0001) return diff;
         // On pass 0 use stable order; on later passes, randomize ties
-        return passIdx === 0 ? a.employee_id - b.employee_id : Math.random() - 0.5;
+        return passIdx === 0 ? a.employee_id - b.employee_id : random() - 0.5;
       });
 
       const chosen = sorted[0];
@@ -2921,16 +3054,12 @@ export function generateSchedule(month: string): { assignments: Assignment[]; wa
 
     // Step 1: Remove per-diem employees who have no station (unassigned)
     const removedPerDiem: Assignment[] = [];
-    for (let i = result.length - 1; i >= 0; i--) {
-      const a = result[i];
-      const emp = employees.find(e => e.id === a.employee_id);
-      if (!emp) continue;
+    for (const a of [...result]) {
       if (a.station_id !== null) continue; // has a station, keep
-
-      if (emp.employment_type === 'per-diem') {
-        removedPerDiem.push(a);
-        result.splice(i, 1);
-      }
+      if (empById.get(a.employee_id)?.employment_type !== 'per-diem') continue;
+      if (isFixed(a)) continue;
+      unassign(a);
+      removedPerDiem.push(a);
     }
 
     // Step 2: Remove per-diem from overstaffed days (all stations at or above min)
@@ -2953,84 +3082,87 @@ export function generateSchedule(month: string): { assignments: Assignment[]; wa
 
       // Day is fully staffed. Check for per-diem who are overflow (at Admin or overflow station)
       for (const a of [...group]) {
-        const emp = employees.find(e => e.id === a.employee_id);
-        if (!emp || emp.employment_type !== 'per-diem') continue;
-
-        // Is this per-diem essential? Check if removing them would understaff their station
-        if (a.station_id === null) {
-          // No station — safe to remove
-          removedPerDiem.push(a);
-          const idx = result.indexOf(a);
-          if (idx >= 0) result.splice(idx, 1);
-          continue;
-        }
+        const emp = empById.get(a.employee_id);
+        if (!emp || emp.employment_type !== 'per-diem' || isFixed(a)) continue;
+        if (a.station_id === null) continue; // already handled in Step 1
         const station = stations.find(s => s.id === a.station_id);
         if (!station) continue;
         const stationCount = group.filter(g => g.station_id === station.id).length;
         const minNeeded = station.name === 'Admin' ? 1 : getMinStaffFinal(station, shiftName);
         if (stationCount > minNeeded) {
           // Station is overstaffed even without this per-diem — remove them
+          unassign(a);
           removedPerDiem.push(a);
-          const idx = result.indexOf(a);
-          if (idx >= 0) result.splice(idx, 1);
-          // Remove from group too
           const gi = group.indexOf(a);
           if (gi >= 0) group.splice(gi, 1);
         }
       }
     }
 
-    // Step 3: Try to place removed per-diem on understaffed days
-    // Rebuild shift+date groups after removals
+    // Step 3: Try to place removed per-diem on understaffed days.
+    // Re-placement honours the same availability rules as the original scheduling:
+    // full PTO, blocked weekdays, custom blocks, weekend availability (ON weekends only),
+    // shift restrictions, max_consecutive_days and the weekly day cap — and keeps the
+    // hours/assignedDates bookkeeping in sync via assign().
     const shiftDateGroupsRebuilt = new Map<string, Assignment[]>();
     for (const a of result) {
       const key = `${a.shift_id}-${a.date}`;
       if (!shiftDateGroupsRebuilt.has(key)) shiftDateGroupsRebuilt.set(key, []);
       shiftDateGroupsRebuilt.get(key)!.push(a);
     }
+    const sortedRebuiltKeys = [...shiftDateGroupsRebuilt.keys()].sort((a, b) => {
+      const ga = shiftDateGroupsRebuilt.get(a)![0], gb = shiftDateGroupsRebuilt.get(b)![0];
+      return ga.date.localeCompare(gb.date) || ga.shift_id - gb.shift_id;
+    });
 
     for (const removed of removedPerDiem) {
-      const emp = employees.find(e => e.id === removed.employee_id);
+      const emp = empById.get(removed.employee_id);
       if (!emp) continue;
       const role = empRoleMapFinal.get(emp.id);
       const quals = (empStationMap.get(emp.id) ?? []).filter(sid =>
         !adminStationFinal || sid !== adminStationFinal.id
       );
+      const allowedShifts = getAllowedShifts(emp.id, constraintMap);
 
       // Find the most understaffed day/shift where this employee could help
       let bestKey = '';
       let bestDeficit = 0;
       let bestStationId = -1;
 
-      for (const [key, group] of shiftDateGroupsRebuilt) {
+      for (const key of sortedRebuiltKeys) {
+        const group = shiftDateGroupsRebuilt.get(key)!;
+        if (group.length === 0) continue;
         const shiftId = group[0].shift_id;
         const date = group[0].date;
         const shiftName = shiftNameMap.get(shiftId) ?? '';
 
-        // Employee must match shift (compare default_shift)
-        const empShift = emp.default_shift;
-        if (empShift !== 'floater' && empShift !== shiftName) continue;
+        // Employee must match shift (compare default_shift) and shift restrictions
+        if (emp.default_shift !== 'floater' && emp.default_shift !== shiftName) continue;
+        if (allowedShifts && !allowedShifts.has(shiftName)) continue;
 
         // Don't put on a day they're already working
-        if (result.some(a => a.employee_id === emp.id && a.date === date)) continue;
+        if (assignedDates.get(emp.id)!.has(date)) continue;
+        // Availability: PTO, blocked/custom-blocked days, off days, weekend caps, consecutive days
+        if (!canWorkDate(emp.id, date)) continue;
+        // Weekends only on their own ON weekends (no extra weekend for an alternating per-diem)
+        const dow = getDow(date);
+        if ((dow === 0 || dow === 6) && !employeeOnWeekends.get(emp.id)?.has(weekendSat(date))) continue;
+        // Weekly day cap (PTO counts)
+        if (weekDaysUsed(emp.id, date) >= targetDaysFor(emp)) continue;
 
-        // Check time off (only full-day blocks assignment)
-        if (timeOff.some(to => to.employee_id === emp.id && to.date === date && to.off_type === 'full')) continue;
+        const groupMap = new Map<number, number>();
+        for (const g of group) if (g.station_id !== null) groupMap.set(g.employee_id, g.station_id);
 
         // Find understaffed station they're qualified for
         for (const sid of quals) {
           const station = realStationsFinal.find(s => s.id === sid);
           if (!station) continue;
+          if (role === 'mlt' && station.require_cls !== 1) continue; // CLS-only station
           const count = group.filter(a => a.station_id === sid).length;
-          const min = getMinStaffFinal(station, shiftName);
-          const deficit = min - count;
+          const deficit = getMinStaffFinal(station, shiftName) - count;
           if (deficit <= 0) continue;
-
-          // Check role constraints
-          if (role === 'mlt') {
-            const mltsHere = group.filter(a => a.station_id === sid && empRoleMapFinal.get(a.employee_id) === 'mlt').length;
-            if (mltsHere >= getMLTSlotsFinal(station)) continue;
-          }
+          // Role caps (1 MLT per station, CLS cap)
+          if (!canPlaceAtStation(emp.id, sid, groupMap, empRoleMapFinal, shiftName)) continue;
 
           if (deficit > bestDeficit) {
             bestDeficit = deficit;
@@ -3042,13 +3174,7 @@ export function generateSchedule(month: string): { assignments: Assignment[]; wa
 
       if (bestKey && bestStationId >= 0) {
         const group = shiftDateGroupsRebuilt.get(bestKey)!;
-        const newAssignment: Assignment = {
-          employee_id: emp.id,
-          shift_id: group[0].shift_id,
-          date: group[0].date,
-          station_id: bestStationId,
-        };
-        result.push(newAssignment);
+        const newAssignment = assign(emp.id, group[0].shift_id, group[0].date, bestStationId);
         group.push(newAssignment);
       }
       // If no placement found, per-diem just doesn't work that day — no warning needed
@@ -3057,14 +3183,14 @@ export function generateSchedule(month: string): { assignments: Assignment[]; wa
     // Step 4: Remove non-per-diem employees who still have no station
     // They must have a station — if we truly can't place them, flag it
     const unplacedNonPerDiem: Assignment[] = [];
-    for (let i = result.length - 1; i >= 0; i--) {
-      const a = result[i];
+    for (const a of [...result]) {
       if (a.station_id !== null) continue;
-      const emp = employees.find(e => e.id === a.employee_id);
+      const emp = empById.get(a.employee_id);
       if (!emp) continue;
       if (emp.role === 'admin') continue; // admins at Admin station should have station_id set
+      if (isFixed(a)) continue; // a manual "no station" row is kept as-is
       unplacedNonPerDiem.push(a);
-      result.splice(i, 1);
+      unassign(a);
     }
 
     for (const a of unplacedNonPerDiem) {

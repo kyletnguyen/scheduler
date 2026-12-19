@@ -104,7 +104,7 @@ describe('lab rules (AM)', () => {
     assert.equal(bad.length, 0, bad.join(', '));
   });
 
-  it('weekends: an MLT is never alone at a bench', { todo: 'Hema/Chem are exempt on weekends ("MLT floats"); month-ending Saturdays also leave Micro MLT-only' }, () => {
+  it('weekends: an MLT is never alone at a bench', { todo: 'policy question for the lab: Hema/Chem are exempt on weekends ("MLT floats"), so an MLT can be alone there' }, () => {
     const bad: string[] = [];
     for (const m of MONTHS) for (const d of monthDates(m).filter(isWeekend)) {
       const day = amDay(m, d);
@@ -123,13 +123,13 @@ describe('lab rules (AM)', () => {
     assert.equal(empty.length, 0, empty.join(', '));
   });
 
-  it('Micro has at least one person every weekend AM', { todo: 'fails only on a Sunday the 1st (nobody scheduled at all)' }, () => {
+  it('Micro has at least one person every weekend AM', () => {
     const mc = stnId('MC');
     const empty = MONTHS.flatMap(m => monthDates(m).filter(isWeekend).filter(d => !amDay(m, d).some(a => a.station_id === mc)));
     assert.equal(empty.length, 0, empty.join(', '));
   });
 
-  it('exactly one supervisor works each weekend day', { todo: '4 supervisors x once-a-month leaves the 5th weekend uncovered; also Sunday the 1st and month-ending Saturdays' }, () => {
+  it('exactly one supervisor works each weekend day', () => {
     const bad: string[] = [];
     for (const m of MONTHS) for (const d of monthDates(m).filter(isWeekend)) {
       const n = new Set(gen.get(m)!.filter(a => a.date === d && roleOf(a.employee_id) === 'admin').map(a => a.employee_id)).size;
@@ -138,11 +138,24 @@ describe('lab rules (AM)', () => {
     assert.equal(bad.length, 0, bad.join(', '));
   });
 
-  it('a supervisor never works more than one weekend per month', () => {
+  // Policy (v2.1): supervisors rotate round-robin over absolute weekends, so with N
+  // weekend-eligible supervisors each one works every N-th weekend, across month boundaries.
+  it('supervisors rotate weekends evenly: never two weekends less than N weeks apart', () => {
+    const admins = ctx.employees.filter(e => e.role === 'admin' && !ctx.constraints.some(c =>
+      c.employee_id === e.id && c.rule_type === 'weekend_availability' && c.rule_value === 'none'));
+    const n = admins.length;
+    assert.ok(n > 0);
+    // Six consecutive months so month boundaries are crossed
+    const all: Assignment[] = [];
+    for (let m = '2026-01'; m <= '2026-06'; m = nextMonth(m)) all.push(...(gen.get(m) ?? h.generate(m).assignments));
     const bad: string[] = [];
-    for (const m of MONTHS) for (const e of ctx.employees.filter(e => e.role === 'admin')) {
-      const weekends = new Set(gen.get(m)!.filter(a => a.employee_id === e.id && isWeekend(a.date)).map(a => (dow(a.date) === 0 ? addDays(a.date, -1) : a.date)));
-      if (weekends.size > 1) bad.push(`${m} ${e.name}: ${weekends.size}`);
+    for (const e of admins) {
+      const sats = [...new Set(all.filter(a => a.employee_id === e.id && isWeekend(a.date))
+        .map(a => (dow(a.date) === 0 ? addDays(a.date, -1) : a.date)))].sort();
+      for (let i = 1; i < sats.length; i++) {
+        const gapWeeks = Math.round((Date.parse(sats[i]) - Date.parse(sats[i - 1])) / (7 * 864e5));
+        if (gapWeeks < n) bad.push(`${e.name}: ${sats[i - 1]} & ${sats[i]} (${gapWeeks} wk apart, want >= ${n})`);
+      }
     }
     assert.equal(bad.length, 0, bad.join(', '));
   });
@@ -168,7 +181,7 @@ describe('lab rules (AM)', () => {
     assert.equal(bad.length, 0, bad.slice(0, 10).join(', '));
   });
 
-  it('full-time staff work 5 days in every full Sun–Sat week, counting PTO as a day', { todo: 'PTO does not count toward the weekly target, so a PTO week can be 6 paid days' }, () => {
+  it('full-time staff work 5 days in every full Sun–Sat week, counting PTO as a day', () => {
     const bad: string[] = [];
     for (const m of MONTHS) {
       const days = monthDates(m);
@@ -188,30 +201,30 @@ describe('lab rules (AM)', () => {
 });
 
 describe('known gaps (todo until fixed)', () => {
-  it('blocked weekdays are respected (per-diem re-placement ignores them)', { todo: 'Phase 3b re-places per-diems without checking blocked_day' }, () => {
+  it('blocked weekdays are respected (per-diem re-placement ignores them)', () => {
     const v = MONTHS.flatMap(m => hardRuleViolations(ctx, m, gen.get(m)!)).filter(x => x.rule === 'worked-blocked-day');
     assert.equal(v.length, 0, fmt(v));
   });
 
-  it('every day has AM coverage', { todo: 'a month that starts on Sunday has nobody on the 1st' }, () => {
+  it('every day has AM coverage', () => {
     const gaps = MONTHS.flatMap(m => uncoveredShifts(ctx, m, gen.get(m)!)).filter(g => g.endsWith(' AM'));
     assert.equal(gaps.length, 0, gaps.join(', '));
   });
 
-  it('a month that starts on Sunday has staff on the 1st', { todo: 'Sunday whose Saturday is in the prior month is never scheduled' }, () => {
+  it('a month that starts on Sunday has staff on the 1st', () => {
     for (const m of MONTHS.filter(m => dow(`${m}-01`) === 0)) {
       assert.ok(gen.get(m)!.some(a => a.date === `${m}-01`), `${m}-01 has nobody scheduled`);
     }
   });
 
-  it('no back-to-back weekends across a month boundary', { todo: 'A/B weekend parity restarts every month' }, () => {
+  it('no back-to-back weekends across a month boundary', () => {
     const all: Assignment[] = [];
     for (let m = '2026-01'; m <= '2026-06'; m = nextMonth(m)) all.push(...(gen.get(m) ?? h.generate(m).assignments));
     const v = backToBackWeekends(ctx, all);
     assert.equal(v.length, 0, fmt(v));
   });
 
-  it('same inputs produce the same schedule', { todo: 'Math.random() with no seed: 5-15% of AM placements change per run' }, () => {
+  it('same inputs produce the same schedule', () => {
     // May: AM placements typically differ 10-15% between runs. (Jan/Oct happen to be stable.)
     const am = ctx.shifts.find(s => s.name === 'AM')!.id;
     const runs = [0, 1, 2, 3].map(() => h.generate('2026-05').assignments.filter(a => a.shift_id === am));
@@ -221,7 +234,7 @@ describe('known gaps (todo until fixed)', () => {
     }
   });
 
-  it('max_consecutive_days is enforced', { todo: 'accepted by the API, ignored by the generator' }, () => {
+  it('max_consecutive_days is enforced', () => {
     const id = empId('Angie');
     const ins = h.db.prepare("INSERT INTO employee_constraints (employee_id, rule_type, rule_value) VALUES (?, 'max_consecutive_days', '3')").run(id);
     try {
