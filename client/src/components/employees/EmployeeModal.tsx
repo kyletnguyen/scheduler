@@ -25,41 +25,90 @@ const TABS: { key: Tab; label: string }[] = [
 
 export default function EmployeeModal({ employee, onClose }: Props) {
   const [tab, setTab] = useState<Tab>('details');
+  // Unsaved edits on the current tab (switching tabs or closing discards them)
+  const [dirty, setDirty] = useState(false);
+  const [pending, setPending] = useState<{ label: string; run: () => void } | null>(null);
+  const reportDirty = useCallback((d: boolean) => setDirty(d), []);
+
+  /** Run an action that would discard the current tab's edits — ask first if there are any. */
+  const guard = (label: string, run: () => void) => {
+    if (!dirty) { run(); return; }
+    setPending({ label, run });
+  };
+  const switchTab = (next: Tab) => {
+    if (next === tab) return;
+    guard(`switch to ${TABS.find(t => t.key === next)?.label}`, () => { setDirty(false); setTab(next); });
+  };
+  const requestClose = () => guard('close', onClose);
+  const currentLabel = TABS.find(t => t.key === tab)?.label ?? '';
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center">
-      <div className="absolute inset-0 bg-black/40" onClick={onClose} />
+      <div className="absolute inset-0 bg-black/40" onClick={requestClose} />
       <div className="relative bg-white rounded-xl shadow-2xl w-full max-w-3xl max-h-[85vh] flex flex-col">
         {/* Header */}
         <div className="flex items-center justify-between px-6 pt-5 pb-3">
           <h2 className="text-lg font-bold text-gray-900">{employee.name}</h2>
-          <button onClick={onClose} className="text-gray-400 hover:text-gray-600 text-xl leading-none">&times;</button>
+          <button onClick={requestClose} className="text-gray-500 hover:text-gray-700 text-xl leading-none" aria-label="Close">&times;</button>
         </div>
 
         {/* Tabs */}
-        <div className="flex gap-1 px-6 border-b border-gray-200">
+        <div className="flex gap-1 px-6 border-b border-gray-200" role="tablist">
           {TABS.map((t) => (
             <button
               key={t.key}
-              onClick={() => setTab(t.key)}
+              role="tab"
+              aria-selected={tab === t.key}
+              onClick={() => switchTab(t.key)}
               className={`px-4 py-2 text-sm font-medium border-b-2 transition-colors -mb-px ${
                 tab === t.key
                   ? 'border-blue-600 text-blue-600'
-                  : 'border-transparent text-gray-500 hover:text-gray-700'
+                  : 'border-transparent text-gray-600 hover:text-gray-800'
               }`}
             >
               {t.label}
+              {tab === t.key && dirty && <span className="ml-1" style={{ color: '#7a4a00' }} title="Unsaved changes">•</span>}
             </button>
           ))}
         </div>
 
         {/* Content */}
         <div className="flex-1 overflow-y-auto px-6 py-4">
-          {tab === 'details' && <DetailsTab employee={employee} onClose={onClose} />}
+          {tab === 'details' && <DetailsTab employee={employee} onClose={onClose} onDirtyChange={reportDirty} />}
           {tab === 'timeoff' && <TimeOffTab employee={employee} />}
-          {tab === 'rules' && <RulesTab employee={employee} onClose={onClose} />}
-          {tab === 'stations' && <StationsTab employee={employee} onClose={onClose} />}
+          {tab === 'rules' && <RulesTab employee={employee} onClose={onClose} onDirtyChange={reportDirty} />}
+          {tab === 'stations' && <StationsTab employee={employee} onClose={onClose} onDirtyChange={reportDirty} />}
         </div>
+
+        {/* Unsaved-changes confirmation */}
+        {pending && (
+          <div className="absolute inset-0 z-10 flex items-center justify-center bg-white/70 rounded-xl" role="alertdialog" aria-modal="true" aria-labelledby="unsaved-title">
+            <div className="bg-white border border-gray-200 rounded-xl shadow-2xl w-full max-w-sm mx-4 overflow-hidden">
+              <div className="px-5 py-4">
+                <h3 id="unsaved-title" className="text-base font-bold text-gray-900">Discard unsaved changes?</h3>
+                <p className="text-sm text-gray-600 mt-2">
+                  You have unsaved changes on the {currentLabel} tab. If you {pending.label} now, they will be lost.
+                </p>
+              </div>
+              <div className="px-5 py-3 bg-gray-50 flex justify-end gap-2 border-t border-gray-100">
+                <button
+                  autoFocus
+                  onClick={() => setPending(null)}
+                  className="px-4 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50"
+                >
+                  Keep editing
+                </button>
+                <button
+                  onClick={() => { const run = pending.run; setPending(null); setDirty(false); run(); }}
+                  className="px-4 py-2 text-sm font-medium text-white rounded-lg hover:opacity-90"
+                  style={{ backgroundColor: '#b42318' }}
+                >
+                  Discard changes
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -577,7 +626,7 @@ interface RequiredShift {
   shift: string;
 }
 
-function RulesTab({ employee, onClose }: { employee: Employee; onClose: () => void }) {
+function RulesTab({ employee, onClose, onDirtyChange }: { employee: Employee; onClose: () => void; onDirtyChange?: (dirty: boolean) => void }) {
   const saveMutation = useSaveConstraints();
   const existing = employee.constraints ?? [];
 
@@ -621,7 +670,7 @@ function RulesTab({ employee, onClose }: { employee: Employee; onClose: () => vo
     setNewReqDate('');
   };
 
-  const handleSave = () => {
+  const buildConstraints = () => {
     const constraints: { rule_type: string; rule_value: string }[] = [];
     constraints.push({ rule_type: 'weekend_availability', rule_value: weekendAvail });
     if (weekendAvail === 'alternating') {
@@ -630,13 +679,26 @@ function RulesTab({ employee, onClose }: { employee: Employee; onClose: () => vo
     if (weekendAvail !== 'none' && (offBefore !== 'auto' || offAfter !== 'auto')) {
       constraints.push({ rule_type: 'weekend_off_pattern', rule_value: JSON.stringify({ before: offBefore, after: offAfter }) });
     }
-    for (const day of blockedDays) constraints.push({ rule_type: 'blocked_day', rule_value: day });
-    for (const req of requiredShifts) constraints.push({ rule_type: 'required_shift', rule_value: JSON.stringify(req) });
+    for (const day of [...blockedDays].sort()) constraints.push({ rule_type: 'blocked_day', rule_value: day });
+    for (const req of [...requiredShifts].sort((a, b) => a.date.localeCompare(b.date))) {
+      constraints.push({ rule_type: 'required_shift', rule_value: JSON.stringify(req) });
+    }
+    return constraints;
+  };
+
+  // Dirty = current rules differ from what the tab opened with
+  const snapshot = JSON.stringify(buildConstraints());
+  const [initialSnapshot] = useState(snapshot);
+  const isDirty = snapshot !== initialSnapshot;
+  useEffect(() => { onDirtyChange?.(isDirty); }, [isDirty, onDirtyChange]);
+
+  const handleSave = () => {
+    const constraints = buildConstraints();
 
     saveMutation.mutate(
       { employeeId: employee.id, constraints },
       {
-        onSuccess: () => { toast.success('Rules saved'); onClose(); },
+        onSuccess: () => { toast.success('Rules saved'); onDirtyChange?.(false); onClose(); },
         onError: (err) => toast.error(err.message),
       }
     );
