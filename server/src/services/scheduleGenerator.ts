@@ -1308,16 +1308,41 @@ export function generateSchedule(month: string, options: GenerateOptions = {}): 
       }
     }
 
+    // Preference fit: for every non-supervisor with 2+ bench stations, the sum over their
+    // bench stations of |days there − bench days × weight share| (Admin excluded).
+    // Used only to break ties between passes with equal criticals/pivotals.
+    let rotationPenalty = 0;
+    const benchIds = new Set(realStns.map(s => s.id));
+    const perEmp = new Map<number, Map<number, number>>();
+    for (const a of assignments) {
+      if (a.station_id === null || !benchIds.has(a.station_id)) continue;
+      if (empRoleMap.get(a.employee_id) === 'admin') continue;
+      if (!perEmp.has(a.employee_id)) perEmp.set(a.employee_id, new Map());
+      const m = perEmp.get(a.employee_id)!;
+      m.set(a.station_id, (m.get(a.station_id) ?? 0) + 1);
+    }
+    for (const [empId, m] of perEmp) {
+      const quals = (empStationMap.get(empId) ?? []).filter(sid => benchIds.has(sid));
+      if (quals.length < 2) continue;
+      const totalW = quals.reduce((sum, q) => sum + getWeight(empId, q), 0);
+      const days = [...m.values()].reduce((x, y) => x + y, 0);
+      for (const q of quals) {
+        const share = totalW > 0 ? getWeight(empId, q) / totalW : 1 / quals.length;
+        rotationPenalty += Math.abs((m.get(q) ?? 0) - days * share);
+      }
+    }
+
     return {
       criticals,
       pivotals,
-      rotationPenalty: 0,
+      rotationPenalty,
       total: criticals * 10000 + pivotals * 100,
     };
   };
 
   let bestStationAssignments: Map<string, number> | null = null;
   let bestScore = Infinity;
+  let bestPrefPenalty = Infinity;
 
   if (stations.length > 0) {
     // ── Stable data computed once before multi-pass loop ──
@@ -1353,46 +1378,73 @@ export function generateSchedule(month: string, options: GenerateOptions = {}): 
       return a.localeCompare(b);
     });
 
+    // ── Preference ledger helpers ──
+    // `placement` counts, per "empId-stationId", the bench days this month so far
+    // (rebuilt from the FINAL station map at the end of every day+shift). Target share
+    // for a station = weight / sum of the employee's bench-station weights (Admin excluded).
+    const weightShare = (empId: number, sid: number): number => {
+      const quals = getBenchQuals(empId);
+      const totalW = quals.reduce((sum, q) => sum + getWeight(empId, q), 0);
+      if (totalW <= 0) return quals.length ? 1 / quals.length : 0;
+      return getWeight(empId, sid) / totalW;
+    };
+    /** How far behind target the employee is at `sid`, counting today's placement as the +1 day. */
+    const prefDeficit = (empId: number, sid: number, placement: Map<string, number>): number => {
+      const quals = getBenchQuals(empId);
+      const totalH = quals.reduce((sum, q) => sum + (placement.get(`${empId}-${q}`) ?? 0), 0);
+      return (totalH + 1) * weightShare(empId, sid) - (placement.get(`${empId}-${sid}`) ?? 0);
+    };
+    /** Total |days − target days| across the employee's bench stations if today is spent at `sid`. */
+    const devAfter = (empId: number, sid: number, placement: Map<string, number>): number => {
+      const quals = getBenchQuals(empId);
+      const totalH = quals.reduce((sum, q) => sum + (placement.get(`${empId}-${q}`) ?? 0), 0) + 1;
+      let dev = 0;
+      for (const q of quals) {
+        const h = (placement.get(`${empId}-${q}`) ?? 0) + (q === sid ? 1 : 0);
+        dev += Math.abs(h - totalH * weightShare(empId, q));
+      }
+      return dev;
+    };
+
     // ══════════════════════════════════════════════════════════════
     // LAYER FUNCTIONS — each processes one day+shift group
     // ══════════════════════════════════════════════════════════════
 
-    // ── Layer 1: Blood Bank — assign exactly 1 CLS, prefer highest BB weight ──
+    // ── Layer 1: Blood Bank — assign exactly 1 CLS, proportional to BB weight ──
+    // Picks the bench CLS who is furthest *behind* their Blood Bank share this month
+    // (deficit vs. weight / sum of bench weights), so a 60% BB person ends up at BB ~60%
+    // of the days they work rather than every day. Supervisors are not used here; they
+    // only cover BB through gap-fill when no CLS can.
     function layer1_bloodBank(
       pool: Assignment[],
       locked: Set<number>,
       stationMap: Map<number, number>,
       passIdx: number,
+      placement: Map<string, number>,
     ) {
       if (!bloodBankStation) return;
-      const bbQualified = pool.filter(a =>
-        !locked.has(a.employee_id)
-        && isCLSRole(a.employee_id, empRoleMap)
-        && empRoleMap.get(a.employee_id) !== 'mlt'
-        && empStationMap.get(a.employee_id)!.includes(bloodBankStation.id)
-        && !isAdminParked(a.employee_id)
-        && employees.find(e => e.id === a.employee_id)?.employment_type !== 'per-diem'
+      const bbQualified = [...new Set(pool.map(a => a.employee_id))].filter(id =>
+        !locked.has(id)
+        && empRoleMap.get(id) === 'cls'
+        && empStationMap.get(id)!.includes(bloodBankStation.id)
+        && !isAdminParked(id)
+        && employees.find(e => e.id === id)?.employment_type !== 'per-diem'
       );
       if (bbQualified.length === 0) return;
 
-      // Sort by BB weight fraction descending — employees with a high BB preference
-      // share get picked first. This directly reflects slider weights without
-      // historical rotation counters.
-      const bbWeightFrac = (empId: number) => {
-        const quals = getBenchQuals(empId);
-        const totalW = quals.reduce((sum, q) => sum + getWeight(empId, q), 0) || 1;
-        return getWeight(empId, bloodBankStation.id) / totalW;
-      };
+      // Single-station BB people first (they have nowhere else to go), then biggest deficit.
+      const onlyBB = (id: number) => getBenchQuals(id).length === 1;
+      const tie = new Map(bbQualified.map(id => [id, passIdx === 0 ? id : random()]));
       const sorted = [...bbQualified].sort((a, b) => {
-        const diff = bbWeightFrac(b.employee_id) - bbWeightFrac(a.employee_id);
-        if (Math.abs(diff) > 0.0001) return diff;
-        // On pass 0 use stable order; on later passes, randomize ties
-        return passIdx === 0 ? a.employee_id - b.employee_id : random() - 0.5;
+        if (onlyBB(a) !== onlyBB(b)) return onlyBB(a) ? -1 : 1;
+        const diff = prefDeficit(b, bloodBankStation.id, placement) - prefDeficit(a, bloodBankStation.id, placement);
+        if (Math.abs(diff) > 1e-9) return diff;
+        return tie.get(a)! - tie.get(b)!;
       });
 
       const chosen = sorted[0];
-      stationMap.set(chosen.employee_id, bloodBankStation.id);
-      locked.add(chosen.employee_id);
+      stationMap.set(chosen, bloodBankStation.id);
+      locked.add(chosen);
     }
 
     // ── Layer 2: MLT Placement — exactly 1 MLT per require_cls station ──
@@ -1495,8 +1547,6 @@ export function generateSchedule(month: string, options: GenerateOptions = {}): 
       for (const [empId, stationId] of bestAssignment) {
         stationMap.set(empId, stationId);
         locked.add(empId);
-        const pk = `${empId}-${stationId}`;
-        placement.set(pk, (placement.get(pk) ?? 0) + 1);
       }
     }
 
@@ -1669,9 +1719,6 @@ export function generateSchedule(month: string, options: GenerateOptions = {}): 
           stationMap.set(empId, bestStation);
           locked.add(empId);
           stationCount.set(bestStation, (stationCount.get(bestStation) ?? 0) + 1);
-          // Track placement for proportional targeting across the month
-          const pk = `${empId}-${bestStation}`;
-          placement.set(pk, (placement.get(pk) ?? 0) + 1);
           // Track overflow CLS at Chem/Hema for monthly balance
           const bStation = realStations.find(s => s.id === bestStation);
           if (bStation && isOverflowStation(bStation)) {
@@ -1683,16 +1730,9 @@ export function generateSchedule(month: string, options: GenerateOptions = {}): 
         }
       }
 
-      // Swap improvement pass: try swapping pairs to reduce proportional deficit.
-      const deficitFor = (empId: number, sid: number): number => {
-        const quals = getBenchQuals(empId);
-        const w = getWeight(empId, sid);
-        const totalW = quals.reduce((sum, q) => sum + getWeight(empId, q), 0) || 1;
-        const totalH = quals.reduce((sum, q) => sum + (placement.get(`${empId}-${q}`) ?? 0), 0);
-        const target = (totalH + 1) * (w / totalW);
-        const hist = placement.get(`${empId}-${sid}`) ?? 0;
-        return Math.abs(target - hist);
-      };
+      // Swap improvement pass: swap two CLS when it brings both closer to their target mix.
+      // Both sides are compared AFTER counting today's placement (devAfter), so the
+      // comparison is symmetric.
       for (const empA of orderedCLS) {
         if (!stationMap.has(empA)) continue;
         const stA = stationMap.get(empA)!;
@@ -1705,22 +1745,15 @@ export function generateSchedule(month: string, options: GenerateOptions = {}): 
           if (!getBenchQuals(empA).includes(stB)) continue;
           if (!getBenchQuals(empB).includes(stA)) continue;
 
-          const scoreBefore = deficitFor(empA, stA) + deficitFor(empB, stB);
-          const scoreAfter = deficitFor(empA, stB) + deficitFor(empB, stA);
+          const scoreBefore = devAfter(empA, stA, placement) + devAfter(empB, stB, placement);
+          const scoreAfter = devAfter(empA, stB, placement) + devAfter(empB, stA, placement);
 
-          if (scoreAfter < scoreBefore) {
-            // Undo old placements
-            const pkAold = `${empA}-${stA}`;
-            const pkBold = `${empB}-${stB}`;
-            placement.set(pkAold, Math.max(0, (placement.get(pkAold) ?? 1) - 1));
-            placement.set(pkBold, Math.max(0, (placement.get(pkBold) ?? 1) - 1));
-            // Apply swap
+          if (scoreAfter < scoreBefore - 1e-9) {
+            // Remove both first so neither move is blocked by the other's seat (same roles, so caps hold).
+            stationMap.delete(empA);
+            stationMap.delete(empB);
             stationMap.set(empA, stB);
             stationMap.set(empB, stA);
-            const pkAnew = `${empA}-${stB}`;
-            const pkBnew = `${empB}-${stA}`;
-            placement.set(pkAnew, (placement.get(pkAnew) ?? 0) + 1);
-            placement.set(pkBnew, (placement.get(pkBnew) ?? 0) + 1);
             break;
           }
         }
@@ -1953,7 +1986,23 @@ export function generateSchedule(month: string, options: GenerateOptions = {}): 
       locked: Set<number>,
       stationMap: Map<number, number>,
       shiftName: string,
+      placement: Map<string, number>,
     ) {
+      // Among the stations that need this per-diem, coverage comes first: a station whose
+      // shortage actually counts (not Hema/Chem on a weekend, where the MLT floats) beats
+      // one that doesn't. Within the same tier, pick the one they are furthest behind on.
+      const date = pool[0]?.date ?? '';
+      const isWkend = date !== '' && (getDow(date) === 0 || getDow(date) === 6);
+      const exemptToday = (sid: number) => {
+        const st = realStations.find(s => s.id === sid);
+        return isWkend && (st?.name === 'Hematology/UA' || st?.name === 'Chemistry');
+      };
+      const pickByDeficit = (empId: number, eligible: number[]): number | undefined =>
+        [...eligible].sort((a, b) =>
+          (Number(exemptToday(a)) - Number(exemptToday(b)))
+          || (prefDeficit(empId, b, placement) - prefDeficit(empId, a, placement))
+          || (eligible.indexOf(a) - eligible.indexOf(b)))[0];
+
       const perDiems = pool.filter(a => {
         if (locked.has(a.employee_id)) return false;
         const emp = employees.find(e => e.id === a.employee_id);
@@ -1967,9 +2016,9 @@ export function generateSchedule(month: string, options: GenerateOptions = {}): 
         if (role !== 'cls') continue;
 
         const quals = getBenchQuals(pd.employee_id);
-        for (const sid of quals) {
+        const eligible = quals.filter(sid => {
           const station = realStations.find(s => s.id === sid);
-          if (!station) continue;
+          if (!station) return false;
 
           const currentStaff = [...stationMap.values()].filter(s => s === sid).length;
           const minNeeded = getMinStaff(station, shiftName);
@@ -1979,14 +2028,15 @@ export function generateSchedule(month: string, options: GenerateOptions = {}): 
           const maxCLS = getMaxCLS(station, shiftName);
 
           // Place if understaffed and CLS slots available, or if station has no CLS at all
-          if (clsHere < maxCLS && (currentStaff < minNeeded || (
+          return clsHere < maxCLS && (currentStaff < minNeeded || (
             station.require_cls === 1 &&
             ![...stationMap.entries()].some(([eid, s]) => s === sid && isCLSRole(eid, empRoleMap))
-          ))) {
-            stationMap.set(pd.employee_id, sid);
-            locked.add(pd.employee_id);
-            break;
-          }
+          ));
+        });
+        const sid = pickByDeficit(pd.employee_id, eligible);
+        if (sid !== undefined) {
+          stationMap.set(pd.employee_id, sid);
+          if (stationMap.get(pd.employee_id) === sid) locked.add(pd.employee_id);
         }
       }
 
@@ -1997,9 +2047,9 @@ export function generateSchedule(month: string, options: GenerateOptions = {}): 
         if (role !== 'mlt') continue;
 
         const quals = getBenchQuals(pd.employee_id);
-        for (const sid of quals) {
+        const eligible = quals.filter(sid => {
           const station = realStations.find(s => s.id === sid);
-          if (!station || station.require_cls !== 1) continue;
+          if (!station || station.require_cls !== 1) return false;
 
           const currentStaff = [...stationMap.values()].filter(s => s === sid).length;
           const minNeeded = getMinStaff(station, shiftName);
@@ -2008,11 +2058,12 @@ export function generateSchedule(month: string, options: GenerateOptions = {}): 
           ).length;
 
           // Only place if station needs staff AND has no MLT yet
-          if (currentStaff < minNeeded && mltsHere === 0) {
-            stationMap.set(pd.employee_id, sid);
-            locked.add(pd.employee_id);
-            break;
-          }
+          return currentStaff < minNeeded && mltsHere === 0;
+        });
+        const sid = pickByDeficit(pd.employee_id, eligible);
+        if (sid !== undefined) {
+          stationMap.set(pd.employee_id, sid);
+          if (stationMap.get(pd.employee_id) === sid) locked.add(pd.employee_id);
         }
       }
     }
@@ -2180,12 +2231,12 @@ export function generateSchedule(month: string, options: GenerateOptions = {}): 
         };
 
         // Run the 7 layers in order
-        layer1_bloodBank(pool, locked, stationMap, passIdx);
+        layer1_bloodBank(pool, locked, stationMap, passIdx, passPlacement);
         layer2_mltPlacement(pool, locked, stationMap, passIdx, shiftName, passPlacement);
         layer3_adminPlacement(pool, locked, stationMap, shiftName);
         layer4_clsRotation(pool, locked, stationMap, shiftName, passIdx, overflowBalance, passPlacement);
         layer5_shaynaFill(pool, locked, stationMap, shiftName);
-        layer6_perDiemFill(pool, locked, stationMap, shiftName);
+        layer6_perDiemFill(pool, locked, stationMap, shiftName, passPlacement);
         layer7_overflow(pool, locked, stationMap, shiftName, overflowBalance);
         // Run gap-fill last — after everyone is placed, reshuffle to fix remaining understaffing
         gapFill(pool, locked, stationMap, shiftName);
@@ -2825,6 +2876,16 @@ export function generateSchedule(month: string, options: GenerateOptions = {}): 
         for (const a of group) {
           a.station_id = stationMap.get(a.employee_id) ?? null;
         }
+
+        // Rebuild the preference ledger from the FINAL placements of this day+shift, so
+        // moves made by gap-fill, Layers 5–7, the repair steps and partial-PTO coverage
+        // are all counted (not just what Layers 1/2/4 first chose).
+        for (const a of group) {
+          if (a.station_id === null || (adminStation && a.station_id === adminStation.id)) continue;
+          if (empRoleMap.get(a.employee_id) === 'admin') continue;
+          const pk = `${a.employee_id}-${a.station_id}`;
+          passPlacement.set(pk, (passPlacement.get(pk) ?? 0) + 1);
+        }
       }
 
       // ── Generate warnings for this pass ──
@@ -3003,8 +3064,11 @@ export function generateSchedule(month: string, options: GenerateOptions = {}): 
 
       // Score this pass
       const passScore = scorePass(result, stations, shifts, empRoleMap);
-      if (passScore.total < bestScore) {
+      // Lexicographic: criticals, then pivotals, then preference fit (only breaks ties).
+      if (passScore.total < bestScore
+          || (passScore.total === bestScore && passScore.rotationPenalty < bestPrefPenalty - 1e-9)) {
         bestScore = passScore.total;
+        bestPrefPenalty = passScore.rotationPenalty;
         bestPassWarnings = [...passWarnings];
         bestStationAssignments = new Map();
         for (const a of result) {

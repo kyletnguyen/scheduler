@@ -257,7 +257,7 @@ describe('known gaps (todo until fixed)', () => {
     assert.equal(mismatched.length, 0, mismatched.join(', '));
   });
 
-  it('60/40 and 70/30 splits land within 10 points over three months (AM full-timers)', { todo: 'swap pass and repair steps ignore weights; splits come out inverted' }, () => {
+  it('60/40 and 70/30 splits land within 10 points over three months (AM full-timers)', () => {
     const setW = (n: string, w: Record<string, number>) => {
       h.db.prepare('DELETE FROM employee_stations WHERE employee_id = ?').run(empId(n));
       let p = 1;
