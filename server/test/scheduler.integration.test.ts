@@ -1,0 +1,273 @@
+/**
+ * Integration tests for the schedule generator, run against a temp copy of the seed DB.
+ * Scope: AM shift (PM/Night are not being tuned yet).
+ *
+ *   npm test            (from server/)
+ *
+ * Tests marked { todo } encode requirements the current engine does NOT meet (see the
+ * audit write-up). They still run and print their failures, but don't fail the suite.
+ * When a gap is fixed, delete its `todo` so it becomes a regression guard.
+ */
+import { describe, it, before } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  createHarness, hardRuleViolations, backToBackWeekends, preferenceReport,
+  stationAgreement, uncoveredShifts, monthDates, dow, nextMonth, addDays,
+  type Harness, type Ctx, type Assignment,
+} from './harness.js';
+
+// Covers: 5-weekend months (Jan, May, Aug, Oct), months starting Sunday (Feb, Mar, Nov),
+// months ending Saturday (Jan, Feb, Oct).
+const MONTHS = ['2026-01', '2026-02', '2026-03', '2026-05', '2026-10', '2026-11'];
+
+let h: Harness;
+let ctx: Ctx;
+const gen = new Map<string, Assignment[]>();
+const empId = (name: string) => ctx.employees.find(e => e.name === name)!.id;
+const stnId = (abbr: string) => ctx.stations.find(s => s.abbr === abbr)!.id;
+
+before(async () => {
+  h = await createHarness();
+  // Seed some full-day PTO so the PTO rule is actually exercised
+  const ins = h.db.prepare("INSERT OR IGNORE INTO time_off (employee_id, date, off_type) SELECT id, ?, 'full' FROM employees WHERE name = ?");
+  for (const [d, n] of [['2026-03-10', 'Vannie'], ['2026-03-11', 'Gaby'], ['2026-05-14', 'Tan'], ['2026-10-06', 'Heather'], ['2026-11-17', 'Angie']]) ins.run(d, n);
+  ctx = h.context();
+  for (const m of MONTHS) gen.set(m, h.generate(m).assignments);
+});
+
+const fmt = (v: { rule: string; detail: string }[]) => v.slice(0, 10).map(x => `${x.rule}: ${x.detail}`).join('\n');
+
+describe('hard rules that hold today', () => {
+  for (const rule of ['double-booked', 'worked-on-PTO', 'unqualified-station', 'weekend-none-violated', 'outside-month']) {
+    it(`never: ${rule}`, () => {
+      const v = MONTHS.flatMap(m => hardRuleViolations(ctx, m, gen.get(m)!)).filter(x => x.rule === rule);
+      assert.equal(v.length, 0, fmt(v));
+    });
+  }
+
+  it('at most one MLT per bench station per shift', () => {
+    const role = new Map(ctx.employees.map(e => [e.id, e.role]));
+    const bad: string[] = [];
+    for (const m of MONTHS) {
+      const counts = new Map<string, number>();
+      for (const a of gen.get(m)!) {
+        if (a.station_id == null || a.station_id === ctx.adminStationId || role.get(a.employee_id) !== 'mlt') continue;
+        const k = `${a.date}|${a.shift_id}|${a.station_id}`;
+        counts.set(k, (counts.get(k) ?? 0) + 1);
+      }
+      for (const [k, c] of counts) if (c > 1) bad.push(`${k} x${c}`);
+    }
+    assert.equal(bad.length, 0, bad.slice(0, 10).join('\n'));
+  });
+
+  it('admins are only placed at Admin or at a bench station they are qualified for', () => {
+    const admins = new Set(ctx.employees.filter(e => e.role === 'admin').map(e => e.id));
+    const qual = new Set(ctx.quals.map(q => `${q.employee_id}-${q.station_id}`));
+    const bad = MONTHS.flatMap(m => gen.get(m)!)
+      .filter(a => admins.has(a.employee_id) && a.station_id !== ctx.adminStationId && !qual.has(`${a.employee_id}-${a.station_id}`));
+    assert.equal(bad.length, 0);
+  });
+
+  it('every non-per-diem employee keeps a station (none dropped as unplaceable)', () => {
+    const pd = new Set(ctx.employees.filter(e => e.employment_type === 'per-diem').map(e => e.id));
+    const unplaced = MONTHS.flatMap(m => gen.get(m)!).filter(a => a.station_id == null && !pd.has(a.employee_id));
+    assert.equal(unplaced.length, 0);
+  });
+});
+
+// ─── Lab rules (AM shift) ───
+// Helpers over the generated months
+const amId = () => ctx.shifts.find(s => s.name === 'AM')!.id;
+const roleOf = (id: number) => ctx.employees.find(e => e.id === id)?.role;
+const isWeekend = (d: string) => dow(d) === 0 || dow(d) === 6;
+const amDay = (m: string, d: string) => gen.get(m)!.filter(a => a.date === d && a.shift_id === amId());
+
+describe('lab rules (AM)', () => {
+  it('MLTs only work stations that allow MLTs (never Blood Bank)', () => {
+    const allow = new Set(ctx.stations.filter(s => s.require_cls === 1 && s.id !== ctx.adminStationId).map(s => s.id));
+    const bad = MONTHS.flatMap(m => gen.get(m)!)
+      .filter(a => roleOf(a.employee_id) === 'mlt' && a.station_id != null && a.station_id !== ctx.adminStationId && !allow.has(a.station_id))
+      .map(a => `${a.date} #${a.employee_id} @${a.station_id}`);
+    assert.equal(bad.length, 0, bad.slice(0, 10).join('\n'));
+  });
+
+  it('weekdays: an MLT is never alone at a bench; a CLS or supervisor is at the same station', () => {
+    const bad: string[] = [];
+    for (const m of MONTHS) for (const d of monthDates(m).filter(d => !isWeekend(d))) {
+      const day = amDay(m, d);
+      for (const st of ctx.stations.filter(s => s.id !== ctx.adminStationId)) {
+        const here = day.filter(a => a.station_id === st.id);
+        if (here.some(a => roleOf(a.employee_id) === 'mlt') && !here.some(a => roleOf(a.employee_id) !== 'mlt'))
+          bad.push(`${d} ${st.abbr}`);
+      }
+    }
+    assert.equal(bad.length, 0, bad.join(', '));
+  });
+
+  it('weekends: an MLT is never alone at a bench', { todo: 'Hema/Chem are exempt on weekends ("MLT floats"); month-ending Saturdays also leave Micro MLT-only' }, () => {
+    const bad: string[] = [];
+    for (const m of MONTHS) for (const d of monthDates(m).filter(isWeekend)) {
+      const day = amDay(m, d);
+      for (const st of ctx.stations.filter(s => s.id !== ctx.adminStationId)) {
+        const here = day.filter(a => a.station_id === st.id);
+        if (here.some(a => roleOf(a.employee_id) === 'mlt') && !here.some(a => roleOf(a.employee_id) !== 'mlt'))
+          bad.push(`${d} ${st.abbr}`);
+      }
+    }
+    assert.equal(bad.length, 0, bad.join(', '));
+  });
+
+  it('Micro has at least one person every weekday AM', () => {
+    const mc = stnId('MC');
+    const empty = MONTHS.flatMap(m => monthDates(m).filter(d => !isWeekend(d)).filter(d => !amDay(m, d).some(a => a.station_id === mc)));
+    assert.equal(empty.length, 0, empty.join(', '));
+  });
+
+  it('Micro has at least one person every weekend AM', { todo: 'fails only on a Sunday the 1st (nobody scheduled at all)' }, () => {
+    const mc = stnId('MC');
+    const empty = MONTHS.flatMap(m => monthDates(m).filter(isWeekend).filter(d => !amDay(m, d).some(a => a.station_id === mc)));
+    assert.equal(empty.length, 0, empty.join(', '));
+  });
+
+  it('exactly one supervisor works each weekend day', { todo: '4 supervisors x once-a-month leaves the 5th weekend uncovered; also Sunday the 1st and month-ending Saturdays' }, () => {
+    const bad: string[] = [];
+    for (const m of MONTHS) for (const d of monthDates(m).filter(isWeekend)) {
+      const n = new Set(gen.get(m)!.filter(a => a.date === d && roleOf(a.employee_id) === 'admin').map(a => a.employee_id)).size;
+      if (n !== 1) bad.push(`${d}: ${n}`);
+    }
+    assert.equal(bad.length, 0, bad.join(', '));
+  });
+
+  it('a supervisor never works more than one weekend per month', () => {
+    const bad: string[] = [];
+    for (const m of MONTHS) for (const e of ctx.employees.filter(e => e.role === 'admin')) {
+      const weekends = new Set(gen.get(m)!.filter(a => a.employee_id === e.id && isWeekend(a.date)).map(a => (dow(a.date) === 0 ? addDays(a.date, -1) : a.date)));
+      if (weekends.size > 1) bad.push(`${m} ${e.name}: ${weekends.size}`);
+    }
+    assert.equal(bad.length, 0, bad.join(', '));
+  });
+
+  it('alternating staff work every other weekend within a month', () => {
+    const v = MONTHS.flatMap(m => backToBackWeekends(ctx, gen.get(m)!));
+    assert.equal(v.length, 0, fmt(v));
+  });
+
+  it('full- and part-time staff work Saturday and Sunday as a pair', () => {
+    const bad: string[] = [];
+    for (const m of MONTHS) {
+      const days = monthDates(m);
+      for (const e of ctx.employees.filter(e => e.employment_type !== 'per-diem')) {
+        const mine = new Set(gen.get(m)!.filter(a => a.employee_id === e.id).map(a => a.date));
+        for (const sat of days.filter(d => dow(d) === 6)) {
+          const sun = days.find(d => d > sat && dow(d) === 0);
+          if (!sun) continue; // weekend split across months
+          if (mine.has(sat) !== mine.has(sun)) bad.push(`${e.name} ${sat}`);
+        }
+      }
+    }
+    assert.equal(bad.length, 0, bad.slice(0, 10).join(', '));
+  });
+
+  it('full-time staff work 5 days in every full Sun–Sat week, counting PTO as a day', { todo: 'PTO does not count toward the weekly target, so a PTO week can be 6 paid days' }, () => {
+    const bad: string[] = [];
+    for (const m of MONTHS) {
+      const days = monthDates(m);
+      const sundays = days.filter(d => dow(d) === 0 && days.includes(days[days.indexOf(d) + 6]));
+      for (const e of ctx.employees.filter(e => e.employment_type === 'full-time' && e.target_hours_week === 40)) {
+        const mine = new Set(gen.get(m)!.filter(a => a.employee_id === e.id).map(a => a.date));
+        const pto = new Set(ctx.timeOff.filter(t => t.employee_id === e.id).map(t => t.date));
+        for (const sun of sundays) {
+          const week = days.slice(days.indexOf(sun), days.indexOf(sun) + 7);
+          const worked = week.filter(d => mine.has(d)).length;
+          if (worked + week.filter(d => pto.has(d)).length !== 5) bad.push(`${e.name} wk ${sun}: ${worked}`);
+        }
+      }
+    }
+    assert.equal(bad.length, 0, bad.slice(0, 15).join(', '));
+  });
+});
+
+describe('known gaps (todo until fixed)', () => {
+  it('blocked weekdays are respected (per-diem re-placement ignores them)', { todo: 'Phase 3b re-places per-diems without checking blocked_day' }, () => {
+    const v = MONTHS.flatMap(m => hardRuleViolations(ctx, m, gen.get(m)!)).filter(x => x.rule === 'worked-blocked-day');
+    assert.equal(v.length, 0, fmt(v));
+  });
+
+  it('every day has AM coverage', { todo: 'a month that starts on Sunday has nobody on the 1st' }, () => {
+    const gaps = MONTHS.flatMap(m => uncoveredShifts(ctx, m, gen.get(m)!)).filter(g => g.endsWith(' AM'));
+    assert.equal(gaps.length, 0, gaps.join(', '));
+  });
+
+  it('a month that starts on Sunday has staff on the 1st', { todo: 'Sunday whose Saturday is in the prior month is never scheduled' }, () => {
+    for (const m of MONTHS.filter(m => dow(`${m}-01`) === 0)) {
+      assert.ok(gen.get(m)!.some(a => a.date === `${m}-01`), `${m}-01 has nobody scheduled`);
+    }
+  });
+
+  it('no back-to-back weekends across a month boundary', { todo: 'A/B weekend parity restarts every month' }, () => {
+    const all: Assignment[] = [];
+    for (let m = '2026-01'; m <= '2026-06'; m = nextMonth(m)) all.push(...(gen.get(m) ?? h.generate(m).assignments));
+    const v = backToBackWeekends(ctx, all);
+    assert.equal(v.length, 0, fmt(v));
+  });
+
+  it('same inputs produce the same schedule', { todo: 'Math.random() with no seed: 5-15% of AM placements change per run' }, () => {
+    // May: AM placements typically differ 10-15% between runs. (Jan/Oct happen to be stable.)
+    const am = ctx.shifts.find(s => s.name === 'AM')!.id;
+    const runs = [0, 1, 2, 3].map(() => h.generate('2026-05').assignments.filter(a => a.shift_id === am));
+    for (const r of runs.slice(1)) {
+      const g = stationAgreement(runs[0], r);
+      assert.equal(g.sameStation, g.total, `${g.total - g.sameStation} of ${g.total} AM placements differ between runs`);
+    }
+  });
+
+  it('max_consecutive_days is enforced', { todo: 'accepted by the API, ignored by the generator' }, () => {
+    const id = empId('Angie');
+    const ins = h.db.prepare("INSERT INTO employee_constraints (employee_id, rule_type, rule_value) VALUES (?, 'max_consecutive_days', '3')").run(id);
+    try {
+      const dates = h.generate('2026-03').assignments.filter(a => a.employee_id === id).map(a => a.date).sort();
+      let run = 1, maxRun = 1;
+      for (let i = 1; i < dates.length; i++) {
+        const prev = new Date(dates[i - 1] + 'T00:00:00Z').getTime();
+        run = new Date(dates[i] + 'T00:00:00Z').getTime() - prev === 864e5 ? run + 1 : 1;
+        maxRun = Math.max(maxRun, run);
+      }
+      assert.ok(maxRun <= 3, `Angie worked ${maxRun} days in a row`);
+    } finally {
+      h.db.prepare('DELETE FROM employee_constraints WHERE id = ?').run(ins.lastInsertRowid);
+    }
+  });
+
+  it('the % shown in Station Preferences equals what the engine targets', { todo: 'UI includes Admin in the total; the engine excludes it' }, () => {
+    const mismatched = preferenceReport(ctx, MONTHS.flatMap(m => gen.get(m)!)).filter(r => r.shift === 'am')
+      .flatMap(r => Object.entries(r.stations).filter(([, s]) => Math.abs(s.uiShare - s.target) > 0.01).map(([k]) => `${r.employee}/${k}`));
+    assert.equal(mismatched.length, 0, mismatched.join(', '));
+  });
+
+  it('60/40 and 70/30 splits land within 10 points over three months (AM full-timers)', { todo: 'swap pass and repair steps ignore weights; splits come out inverted' }, () => {
+    const setW = (n: string, w: Record<string, number>) => {
+      h.db.prepare('DELETE FROM employee_stations WHERE employee_id = ?').run(empId(n));
+      let p = 1;
+      for (const [k, v] of Object.entries(w)) {
+        h.db.prepare('INSERT INTO employee_stations (employee_id, station_id, priority, weight) VALUES (?, ?, ?, ?)').run(empId(n), stnId(k), p++, v);
+      }
+    };
+    const saved = h.db.prepare('SELECT * FROM employee_stations').all() as any[];
+    try {
+      setW('Angie', { CH: 60, HM: 40 });
+      setW('Janelle', { HM: 60, CH: 40 });
+      setW('Randy', { BB: 60, MC: 40 });
+      setW('Vannie', { MC: 70, HM: 30 });
+      const c = h.context();
+      const all = ['2026-03', '2026-04', '2026-05'].flatMap(m => h.generate(m).assignments);
+      const rows = preferenceReport(c, all).filter(r => ['Angie', 'Janelle', 'Randy', 'Vannie'].includes(r.employee));
+      const off = rows.filter(r => r.maxDevPts > 10)
+        .map(r => `${r.employee}: ${Object.entries(r.stations).map(([k, s]) => `${k} ${Math.round(s.actual * 100)}% (want ${Math.round(s.target * 100)}%)`).join(', ')}`);
+      assert.equal(off.length, 0, off.join('\n'));
+    } finally {
+      h.db.prepare('DELETE FROM employee_stations').run();
+      const ins = h.db.prepare('INSERT INTO employee_stations (id, employee_id, station_id, priority, weight) VALUES (?, ?, ?, ?, ?)');
+      for (const r of saved) ins.run(r.id, r.employee_id, r.station_id, r.priority, r.weight);
+    }
+  });
+});
