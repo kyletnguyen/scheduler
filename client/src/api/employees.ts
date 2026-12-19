@@ -13,6 +13,8 @@ export async function createEmployee(data: {
   employment_type: Employee['employment_type'];
   target_hours_week: number;
   default_shift: DefaultShift;
+  role?: Employee['role'];
+  email?: string | null;
 }): Promise<Employee> {
   const res = await fetch(BASE, {
     method: 'POST',
@@ -29,6 +31,7 @@ export async function updateEmployee(id: number, data: {
   target_hours_week: number;
   default_shift: DefaultShift;
   role: Employee['role'];
+  email?: string | null;
 }): Promise<Employee> {
   const res = await fetch(`${BASE}/${id}`, {
     method: 'PUT',
