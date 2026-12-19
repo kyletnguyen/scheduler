@@ -373,12 +373,34 @@ function buildWeekendPlans(
   return plans;
 }
 
-// ─── Analyze existing schedule for warnings ───
+// ─── Warnings (shared by analyzeSchedule and generateSchedule) ───
 
-export function analyzeSchedule(month: string): { warnings: string[] } {
-  const warnings: string[] = [];
+interface TimeOffRow { employee_id: number; date: string; off_type: string }
 
-  const employees = db.prepare('SELECT * FROM employees WHERE is_active = 1').all() as Employee[];
+interface WarningInputs {
+  month: string;
+  employees: Employee[];
+  shifts: Shift[];
+  stations: Station[];
+  constraintMap: Map<number, Constraint[]>;
+  timeOff: TimeOffRow[];
+  /** Qualified station ids per employee (with the engine's defaults applied). */
+  empStationMap: Map<number, number[]>;
+  /** The schedule being checked (this month). */
+  assignments: Assignment[];
+  /** Saved assignments in the week before/after the month, for cross-month weekend checks. */
+  adjacent: Assignment[];
+}
+
+function monthDates(month: string): string[] {
+  const [year, mon] = month.split('-').map(Number);
+  const n = new Date(Date.UTC(year, mon, 0)).getUTCDate();
+  return Array.from({ length: n }, (_, i) => `${month}-${String(i + 1).padStart(2, '0')}`);
+}
+
+/** Load everything computeWarnings needs from the DB, except the month's assignments. */
+function loadWarningInputs(month: string): Omit<WarningInputs, 'assignments'> {
+  const employees = db.prepare('SELECT * FROM employees WHERE is_active = 1 ORDER BY id').all() as Employee[];
   const shifts = db.prepare('SELECT * FROM shifts ORDER BY id').all() as Shift[];
   const stations = db.prepare('SELECT * FROM stations WHERE is_active = 1 ORDER BY id').all() as Station[];
 
@@ -391,280 +413,282 @@ export function analyzeSchedule(month: string): { warnings: string[] } {
     constraintMap.get(c.employee_id)!.push(c);
   }
 
-  const timeOff = db.prepare("SELECT * FROM time_off WHERE date LIKE ? || '%'").all(month) as {
-    employee_id: number; date: string; off_type: string;
-  }[];
+  const timeOff = db.prepare("SELECT employee_id, date, off_type FROM time_off WHERE date LIKE ? || '%'").all(month) as TimeOffRow[];
 
   const empStationRows = db.prepare(`
-    SELECT es.employee_id, es.station_id, es.weight FROM employee_stations es
+    SELECT es.employee_id, es.station_id FROM employee_stations es
     JOIN stations s ON es.station_id = s.id WHERE s.is_active = 1
     ORDER BY es.employee_id, es.priority
-  `).all() as { employee_id: number; station_id: number; weight: number }[];
+  `).all() as { employee_id: number; station_id: number }[];
   const empStationMap = new Map<number, number[]>();
   for (const row of empStationRows) {
     if (!empStationMap.has(row.employee_id)) empStationMap.set(row.employee_id, []);
     empStationMap.get(row.employee_id)!.push(row.station_id);
   }
-  const benchStationIdsAnalyze = stations.filter(s => s.name !== 'Admin').map(s => s.id);
-  const allStationIdsAnalyze = stations.map(s => s.id);
+  const benchIds = stations.filter(s => s.name !== 'Admin').map(s => s.id);
+  const allIds = stations.map(s => s.id);
   for (const emp of employees) {
     if (!empStationMap.has(emp.id) || empStationMap.get(emp.id)!.length === 0) {
-      empStationMap.set(emp.id, emp.role === 'admin' ? [...allStationIdsAnalyze] : [...benchStationIdsAnalyze]);
+      empStationMap.set(emp.id, emp.role === 'admin' ? [...allIds] : [...benchIds]);
     }
   }
 
-  // Load current assignments
-  const result = db.prepare(`
-    SELECT sa.employee_id, sa.shift_id, sa.date, sa.station_id
-    FROM schedule_assignments sa
-    JOIN employees e ON sa.employee_id = e.id
-    WHERE sa.date LIKE ? || '%'
-  `).all(month) as Assignment[];
+  const dates = monthDates(month);
+  const adjacent = db.prepare(`
+    SELECT employee_id, shift_id, date, station_id FROM schedule_assignments
+    WHERE (date >= ? AND date < ?) OR (date > ? AND date <= ?)
+  `).all(addDays(dates[0], -8), dates[0], dates[dates.length - 1], addDays(dates[dates.length - 1], 8)) as Assignment[];
 
-  if (result.length === 0) {
-    warnings.push('No assignments found for this month');
-    return { warnings };
-  }
+  return { month, employees, shifts, stations, constraintMap, timeOff, empStationMap, adjacent };
+}
 
-  // Date setup
-  const [year, mon] = month.split('-').map(Number);
-  const daysInMonth = new Date(year, mon, 0).getDate();
-  const dates: string[] = [];
-  for (let d = 1; d <= daysInMonth; d++) {
-    dates.push(`${month}-${String(d).padStart(2, '0')}`);
-  }
-  const weekendSatsList = [...new Set(
-    dates.filter(d => getDow(d) === 0 || getDow(d) === 6).map(weekendSat)
-  )].filter(sat => sat >= dates[0] && sat <= dates[dates.length - 1]).sort();
+/** Every warning for a schedule, computed from the assignments as they stand (ungrouped). */
+function computeWarnings(inp: WarningInputs): string[] {
+  const { month, employees, shifts, stations, constraintMap, timeOff, empStationMap, assignments: result, adjacent } = inp;
+  const warnings: string[] = [];
+  const dates = monthDates(month);
+  const empById = new Map(employees.map(e => [e.id, e]));
+  const nameOf = (id: number) => empById.get(id)?.name ?? `Employee #${id}`;
+  const roleOf = (id: number) => empById.get(id)?.role;
+  const isCLSRole = (id: number) => roleOf(id) === 'cls' || roleOf(id) === 'admin';
+  const shiftById = new Map(shifts.map(s => [s.id, s]));
+  const shiftLabelOf = (id: number) => shiftById.get(id)?.name ?? 'Unknown';
+  const isWeekendDate = (d: string) => getDow(d) === 0 || getDow(d) === 6;
+  const isHemaOrChem = (s: Station) => s.name === 'Hematology/UA' || s.name === 'Chemistry';
 
-  // Build indexes
+  // Station requirement helpers (same definitions the generator uses)
+  const getCLSNeeded = (station: Station, shiftName: string): number => {
+    if (shiftName === 'am') return (station as any).min_staff_am ?? station.min_staff ?? 1;
+    if (shiftName === 'pm') return (station as any).min_staff_pm ?? station.min_staff ?? 1;
+    if (shiftName === 'night') return (station as any).min_staff_night ?? station.min_staff ?? 1;
+    return station.min_staff ?? 1;
+  };
+  const getMLTSlots = (station: Station): number => (station as any).min_mlt || (station.require_cls === 1 ? 1 : 0);
+  const getMinStaff = (station: Station, shiftName: string) => getCLSNeeded(station, shiftName) + getMLTSlots(station);
+  const isOverflowStation = (station: Station) => station.name === 'Chemistry';
+  const getMaxStaff = (station: Station, shiftName: string) => getMinStaff(station, shiftName) + (isOverflowStation(station) ? 1 : 0);
+
+  const fullPTO = new Set(timeOff.filter(t => t.off_type === 'full').map(t => `${t.employee_id}-${t.date}`));
+  const partialPTO = new Set(timeOff.filter(t => t.off_type === 'custom').map(t => `${t.employee_id}-${t.date}`));
+
+  // Indexes
   const assignedDates = new Map<number, Set<string>>();
   for (const emp of employees) assignedDates.set(emp.id, new Set());
-  for (const a of result) {
-    assignedDates.get(a.employee_id)?.add(a.date);
-  }
+  for (const a of result) assignedDates.get(a.employee_id)?.add(a.date);
+  const workingOn = (empId: number, date: string) => assignedDates.get(empId)?.has(date) ?? false;
 
-  const shiftHoursMap = new Map<number, number>();
-  for (const s of shifts) shiftHoursMap.set(s.id, getShiftHours(s));
-
-  const weekNumbers = [...new Set(dates.map(weekId))];
-  const weekHours = new Map<string, number>();
-  for (const a of result) {
-    const wk = weekId(a.date);
-    const key = `${a.employee_id}-${wk}`;
-    weekHours.set(key, (weekHours.get(key) ?? 0) + (shiftHoursMap.get(a.shift_id) ?? 8));
-  }
-
-  // Shift+date groups for station analysis
   const shiftDateGroups = new Map<string, Assignment[]>();
   for (const a of result) {
     const key = `${a.shift_id}-${a.date}`;
     if (!shiftDateGroups.has(key)) shiftDateGroups.set(key, []);
     shiftDateGroups.get(key)!.push(a);
   }
+  const sortedGroups = [...shiftDateGroups.values()].sort((x, y) =>
+    x[0].date.localeCompare(y[0].date) || x[0].shift_id - y[0].shift_id);
 
-  // ── Station warnings (exclude Admin station) ──
   const warnStations = stations.filter(s => s.name !== 'Admin');
-  if (warnStations.length > 0) {
-    const empRoleMap = new Map<number, string>();
-    for (const emp of employees) empRoleMap.set(emp.id, emp.role);
 
-    // Understaffing per station per shift+date
-    // Helper: CLS needed for a station on a given shift
-    const getCLSNeededAnalyze = (station: typeof warnStations[0], shiftName: string): number => {
-      if (shiftName === 'am') return (station as any).min_staff_am ?? station.min_staff ?? 1;
-      if (shiftName === 'pm') return (station as any).min_staff_pm ?? station.min_staff ?? 1;
-      if (shiftName === 'night') return (station as any).min_staff_night ?? station.min_staff ?? 1;
-      return station.min_staff ?? 1;
-    };
-    const getMLTSlotsAnalyze = (station: typeof warnStations[0], shiftName?: string): number => {
-      return (station as any).min_mlt || (station.require_cls === 1 ? 1 : 0);
-    };
-    const getMinStaffAnalyze = (station: typeof warnStations[0], shiftName: string): number => {
-      return getCLSNeededAnalyze(station, shiftName) + getMLTSlotsAnalyze(station, shiftName);
-    };
-
-    for (const [, group] of shiftDateGroups) {
-      const groupShiftName = shifts.find(s => s.id === group[0].shift_id)?.name?.toLowerCase() ?? '';
-      const isAMShift = groupShiftName === 'am';
-      for (const station of warnStations) {
-        const minNeeded = getMinStaffAnalyze(station, groupShiftName);
-        const stationAssignees = group.filter(a => a.station_id === station.id);
-        const assigned = stationAssignees.length;
-        if (assigned < minNeeded) {
-          const dow = getDow(group[0].date);
-          const isWkend = dow === 0 || dow === 6;
-          const isHemaOrChem = station.name === 'Hematology/UA' || station.name === 'Chemistry';
-          // On weekends, 1 MLT floats between Hema and Chemistry — suppress individual understaffing
-          if (!(isWkend && isHemaOrChem)) {
-            const shiftName = shifts.find(s => s.id === group[0].shift_id)?.name ?? 'Unknown';
-            // PM/Night per-station shortages are INFO (only 1-3 people cover all stations)
-            const severity = isAMShift ? 'CRITICAL' : 'INFO';
-            warnings.push(`${severity}: ${station.name} needs ${minNeeded} staff but only ${assigned} assigned on ${group[0].date} (${shiftName})`);
-          }
-        }
-        if (stationAssignees.length > 0) {
-          // Check MLT preference for stations that allow MLTs
-          const allowsMLT = station.require_cls === 1;
-          if (allowsMLT) {
-            const hasMLT = stationAssignees.some(a => empRoleMap.get(a.employee_id) === 'mlt');
-            if (!hasMLT) {
-              // On weekends, MLTs float between Hema and Chemistry — suppress if partner has MLT
-              const dow = getDow(group[0].date);
-              const isWeekend = dow === 0 || dow === 6;
-              const isHemaOrChem = station.name === 'Hematology/UA' || station.name === 'Chemistry';
-              let suppress = false;
-              if (isWeekend && isHemaOrChem) {
-                suppress = true;
-              }
-              if (!suppress) {
-                const shiftName = shifts.find(s => s.id === group[0].shift_id)?.name ?? 'Unknown';
-                warnings.push(`PIVOTAL: ${station.name} has no MLT assigned on ${group[0].date} (${shiftName})`);
-              }
-            }
-          }
-          // Check CLS coverage for stations that require it
-          if (station.require_cls === 1) {
-            const hasCLS = stationAssignees.some(a => {
-              const role = empRoleMap.get(a.employee_id);
-              return role === 'cls' || role === 'admin';
-            });
-            if (!hasCLS) {
-              const shiftName = shifts.find(s => s.id === group[0].shift_id)?.name ?? 'Unknown';
-              const severity = isAMShift ? 'CRITICAL' : 'INFO';
-              warnings.push(`${severity}: ${station.name} has no CLS assigned on ${group[0].date} (${shiftName})`);
-            }
-          }
-        }
-      }
+  // ── Scheduled on a full-day PTO date ──
+  for (const a of [...result].sort((x, y) => x.date.localeCompare(y.date) || x.employee_id - y.employee_id)) {
+    if (fullPTO.has(`${a.employee_id}-${a.date}`)) {
+      warnings.push(`CRITICAL: ${nameOf(a.employee_id)} is scheduled on ${a.date} (${shiftLabelOf(a.shift_id)}) but has full-day PTO — remove the assignment or deny the PTO`);
     }
+  }
 
-    // Pivotal employee detection (skip Admin)
+  // ── Per station, per shift+date ──
+  for (const group of sortedGroups) {
+    const date = group[0].date;
+    const shiftLabel = shiftLabelOf(group[0].shift_id);
+    const shiftName = shiftLabel.toLowerCase();
+    const isAM = shiftName === 'am';
+    const weekend = isWeekendDate(date);
+
     for (const station of warnStations) {
-      const qualifiedIds = employees.filter(e => empStationMap.get(e.id)?.includes(station.id)).map(e => e.id);
-      if (qualifiedIds.length <= 1) {
-        const name = qualifiedIds.length === 1 ? employees.find(e => e.id === qualifiedIds[0])?.name : 'No one';
-        warnings.push(`CRITICAL: ${name} is the ONLY person qualified for ${station.name} — no backup`);
-        continue;
-      }
-      for (const [, group] of shiftDateGroups) {
-        const stationAssignees = group.filter(a => a.station_id === station.id);
-        if (stationAssignees.length === 1) {
-          // If min_staff is 1, having 1 person is fine — not a pivotal concern
-          const groupShiftName = shifts.find(s => s.id === group[0].shift_id)?.name?.toLowerCase() ?? '';
-          const minNeeded = getMinStaffAnalyze(station, groupShiftName);
-          if (minNeeded <= 1) continue; // 1 person meets the requirement
+      const here = group.filter(a => a.station_id === station.id);
+      const minNeeded = getMinStaff(station, shiftName);
+      // On weekends, 1 MLT floats between Hema and Chemistry — no per-station requirement there
+      const exempt = weekend && isHemaOrChem(station);
 
-          const pivotal = employees.find(e => e.id === stationAssignees[0].employee_id);
-          const others = qualifiedIds.filter(id => id !== stationAssignees[0].employee_id);
-          const anyBackup = others.some(id => result.some(r => r.employee_id === id && r.date === stationAssignees[0].date));
-          if (!anyBackup) {
-            const shiftName = shifts.find(s => s.id === stationAssignees[0].shift_id)?.name ?? 'Unknown';
-            warnings.push(`PIVOTAL: ${pivotal?.name} is sole ${station.name} coverage on ${stationAssignees[0].date} (${shiftName})`);
-          }
+      if (here.length < minNeeded && !exempt) {
+        // PM/Night per-station shortages are INFO (only 1-3 people cover all stations)
+        const severity = isAM ? 'CRITICAL' : 'INFO';
+        warnings.push(`${severity}: ${station.name} needs ${minNeeded} staff but only ${here.length} assigned on ${date} (${shiftLabel})`);
+      }
+
+      // Overstaffed beyond the overflow cap (partial-PTO cover is intentional)
+      const hasPartialHere = here.some(a => partialPTO.has(`${a.employee_id}-${date}`));
+      if (here.length > getMaxStaff(station, shiftName) && !hasPartialHere) {
+        warnings.push(`WARNING: ${station.name} has ${here.length} staff (max ${getMaxStaff(station, shiftName)}) on ${date} (${shiftLabel})`);
+      }
+
+      // Overflow CLS at Chemistry (extra help, not required)
+      if (isOverflowStation(station)) {
+        const cls = here.filter(a => isCLSRole(a.employee_id));
+        if (cls.length > getCLSNeeded(station, shiftName)) {
+          warnings.push(`SUGGESTION: ${nameOf(cls[cls.length - 1].employee_id)} is extra CLS at ${station.name} on ${date} (${shiftLabel}) — can be moved to another station if needed`);
+        }
+      }
+
+      if (here.length === 0) continue;
+
+      if (station.require_cls === 1 && !exempt && !here.some(a => roleOf(a.employee_id) === 'mlt')) {
+        warnings.push(`PIVOTAL: ${station.name} has no MLT assigned on ${date} (${shiftLabel})`);
+      }
+
+      if (!here.some(a => isCLSRole(a.employee_id))) {
+        const mlts = here.filter(a => roleOf(a.employee_id) === 'mlt');
+        if (mlts.length > 0 && isAM && !weekend) {
+          // An MLT must work alongside a CLS or supervisor at the same bench on weekday AM
+          const names = mlts.map(a => nameOf(a.employee_id)).join(', ');
+          warnings.push(`CRITICAL: ${names} (MLT) is at ${station.name} on ${date} (${shiftLabel}) with no CLS or supervisor at the station`);
+        } else if (station.require_cls === 1 || mlts.length > 0) {
+          const severity = isAM ? 'CRITICAL' : 'INFO';
+          warnings.push(`${severity}: ${station.name} has no CLS assigned on ${date} (${shiftLabel})`);
         }
       }
     }
+  }
 
-    // Time-off conflicts (skip Admin, only full-day PTO is a coverage gap)
-    for (const to of timeOff) {
-      if (to.off_type !== 'full') continue;
-      const empStations = empStationMap.get(to.employee_id) ?? [];
-      if (empStations.length === 0) continue;
-      const empName = employees.find(e => e.id === to.employee_id)?.name ?? `Employee #${to.employee_id}`;
-      for (const stationId of empStations) {
-        const station = warnStations.find(s => s.id === stationId);
-        if (!station) continue; // skip Admin
-        const others = employees.filter(e => e.id !== to.employee_id && empStationMap.get(e.id)?.includes(stationId));
-        const othersWorking = others.filter(e => result.some(r => r.employee_id === e.id && r.date === to.date));
-        if (othersWorking.length === 0) {
-          warnings.push(`CRITICAL: ${empName} is off ${to.date} but no other ${station.name}-qualified employee is scheduled — deny time-off or reassign coverage`);
+  // ── Single points of failure ──
+  for (const station of warnStations) {
+    const qualifiedIds = employees.filter(e => empStationMap.get(e.id)?.includes(station.id)).map(e => e.id);
+    if (qualifiedIds.length === 0) {
+      warnings.push(`CRITICAL: No one is qualified for ${station.name}`);
+      continue;
+    }
+    if (qualifiedIds.length === 1) {
+      warnings.push(`CRITICAL: ${nameOf(qualifiedIds[0])} is the ONLY person qualified for ${station.name} — no backup`);
+      continue;
+    }
+    for (const group of sortedGroups) {
+      const here = group.filter(a => a.station_id === station.id);
+      if (here.length !== 1) continue;
+      const shiftName = shiftLabelOf(group[0].shift_id).toLowerCase();
+      if (getMinStaff(station, shiftName) <= 1) continue; // 1 person meets the requirement
+      const date = here[0].date;
+      const others = qualifiedIds.filter(id => id !== here[0].employee_id);
+      if (!others.some(id => workingOn(id, date))) {
+        warnings.push(`PIVOTAL: ${nameOf(here[0].employee_id)} is sole ${station.name} coverage on ${date} (${shiftLabelOf(here[0].shift_id)})`);
+      }
+    }
+  }
+
+  // ── Time-off coverage conflicts (full-day PTO only) ──
+  for (const to of timeOff) {
+    if (to.off_type !== 'full') continue;
+    for (const stationId of empStationMap.get(to.employee_id) ?? []) {
+      const station = warnStations.find(s => s.id === stationId);
+      if (!station) continue; // skip Admin
+      const othersWorking = employees.some(e => e.id !== to.employee_id
+        && empStationMap.get(e.id)?.includes(stationId) && workingOn(e.id, to.date));
+      if (!othersWorking) {
+        warnings.push(`CRITICAL: ${nameOf(to.employee_id)} is off ${to.date} but no other ${station.name}-qualified employee is scheduled — deny time-off or reassign coverage`);
+      }
+    }
+  }
+
+  // ── Partial PTO ──
+  for (const to of timeOff) {
+    if (to.off_type !== 'custom') continue;
+    if (!workingOn(to.employee_id, to.date)) {
+      warnings.push(`${to.date} ${nameOf(to.employee_id)} has partial PTO but no station assigned — assign a station for the hours they're working`);
+    }
+  }
+  for (const group of sortedGroups) {
+    const date = group[0].date;
+    const shiftLabel = shiftLabelOf(group[0].shift_id);
+    const sn = shiftLabel.toLowerCase();
+    for (const station of warnStations) {
+      const here = group.filter(a => a.station_id === station.id);
+      const partialEmps = here.filter(a => partialPTO.has(`${a.employee_id}-${date}`));
+      if (partialEmps.length === 0) continue;
+      // Role-aware: an MLT leaving needs MLT cover, a CLS needs CLS/admin cover
+      const pRole = roleOf(partialEmps[0].employee_id);
+      const cover = here.filter(a => !partialPTO.has(`${a.employee_id}-${date}`)
+        && (pRole === 'mlt' ? roleOf(a.employee_id) === 'mlt' : isCLSRole(a.employee_id)));
+      const minRoleNeeded = pRole === 'mlt' ? getMLTSlots(station) : getCLSNeeded(station, sn);
+      if (cover.length >= minRoleNeeded) continue;
+      const names = partialEmps.map(a => nameOf(a.employee_id)).join(', ');
+      warnings.push(`CRITICAL: ${station.name} on ${date} — ${names} has partial PTO with no coverage for the remainder of the shift (${shiftLabel})`);
+    }
+  }
+
+  // ── AM MLTs without a bench station (aggregated per MLT) ──
+  const amShift = shifts.find(s => s.name.toLowerCase() === 'am');
+  if (amShift) {
+    const benchIds = new Set(warnStations.map(s => s.id));
+    const mltStations = warnStations.filter(s => s.require_cls === 1);
+    const datesNeedingMLT: string[] = [];
+    const mltNoBench = new Map<number, string[]>();
+    for (const group of sortedGroups) {
+      if (group[0].shift_id !== amShift.id) continue;
+      const date = group[0].date;
+      if (mltStations.some(st => {
+        const here = group.filter(a => a.station_id === st.id);
+        return here.length > 0 && !here.some(a => roleOf(a.employee_id) === 'mlt');
+      })) datesNeedingMLT.push(date);
+      for (const a of group) {
+        if (roleOf(a.employee_id) !== 'mlt') continue;
+        if (a.station_id === null || !benchIds.has(a.station_id)) {
+          mltNoBench.set(a.employee_id, [...(mltNoBench.get(a.employee_id) ?? []), date]);
         }
       }
     }
-  }
-
-  // Partial PTO checks
-  const partialTimeOff = timeOff.filter(t => t.off_type === 'custom');
-  const partialPTOSetAnalyze = new Set(partialTimeOff.map(t => `${t.employee_id}-${t.date}`));
-
-  // 1) Partial PTO without any assignment
-  for (const to of partialTimeOff) {
-    const hasAssignment = result.some(a => a.employee_id === to.employee_id && a.date === to.date);
-    if (!hasAssignment) {
-      const empName = employees.find(e => e.id === to.employee_id)?.name ?? `Employee #${to.employee_id}`;
-      warnings.push(`${to.date} ${empName} has partial PTO but no station assigned — assign a station for the hours they're working`);
+    for (const [empId, ds] of mltNoBench) {
+      const suggestions = datesNeedingMLT.filter(d => !ds.includes(d)).slice(0, 3).join(', ');
+      warnings.push(suggestions
+        ? `SUGGESTION: ${nameOf(empId)} (MLT) has no bench station on ${ds.length} AM days — consider moving to ${suggestions} which need MLT coverage`
+        : `SUGGESTION: ${nameOf(empId)} (MLT) has no bench station on ${ds.length} AM days — all bench stations already have MLT coverage`);
     }
   }
 
-  // 2) Partial PTO coverage gap — role-aware: MLT leaving needs MLT cover
-  const warnStationsPartial = stations.filter(s => s.name !== 'Admin');
-  const roleMapAnalyze = new Map<number, string>();
-  for (const emp of employees) roleMapAnalyze.set(emp.id, emp.role);
-  for (const shift of shifts) {
-    const shiftLabel = shift.name;
-    for (const date of dates) {
-      const dayAssignments = result.filter(a => a.date === date && a.shift_id === shift.id);
-      for (const station of warnStationsPartial) {
-        const stationAssignees = dayAssignments.filter(a => a.station_id === station.id);
-        if (stationAssignees.length === 0) continue;
-        const partialEmps = stationAssignees.filter(a => partialPTOSetAnalyze.has(`${a.employee_id}-${date}`));
-        if (partialEmps.length === 0) continue;
-        const pRole = roleMapAnalyze.get(partialEmps[0].employee_id);
-        const fullDayEmps = stationAssignees.filter(a => {
-          if (partialPTOSetAnalyze.has(`${a.employee_id}-${date}`)) return false;
-          const r = roleMapAnalyze.get(a.employee_id);
-          if (pRole === 'mlt') return r === 'mlt';
-          return r === 'cls' || r === 'admin';
-        });
-        // Compare against station minimum: a station needing 2 CLS with only 1
-        // full-day CLS still needs a backup even though fullDayEmps > 0
-        const sn = shift.name.toLowerCase();
-        const minRoleNeeded = pRole === 'mlt'
-          ? ((station as any).min_mlt ?? ((station as any).require_cls === 1 ? 1 : 0))
-          : (sn === 'am' ? (station as any).min_staff_am ?? (station as any).min_staff ?? 1
-            : sn === 'pm' ? (station as any).min_staff_pm ?? (station as any).min_staff ?? 1
-            : (station as any).min_staff_night ?? (station as any).min_staff ?? 1);
-        if (fullDayEmps.length >= minRoleNeeded) continue;
-        const names = partialEmps.map(a => employees.find(e => e.id === a.employee_id)?.name ?? `#${a.employee_id}`).join(', ');
-        warnings.push(`CRITICAL: ${station.name} on ${date} — ${names} has partial PTO with no coverage for the remainder of the shift (${shiftLabel})`);
-      }
-    }
+  // ── Hours (admins excluded) ──
+  const weekHours = new Map<string, number>();
+  for (const a of result) {
+    const key = `${a.employee_id}-${weekId(a.date)}`;
+    const shift = shiftById.get(a.shift_id);
+    weekHours.set(key, (weekHours.get(key) ?? 0) + (shift ? getShiftHours(shift) : 8));
   }
-
-  // Hours warnings (exclude admins)
+  const weekNumbers = [...new Set(dates.map(weekId))];
   for (const emp of employees) {
     if (emp.role === 'admin') continue;
     for (const wk of weekNumbers) {
-      const key = `${emp.id}-${wk}`;
-      const hours = weekHours.get(key) ?? 0;
+      const hours = weekHours.get(`${emp.id}-${wk}`) ?? 0;
       if (emp.target_hours_week > 0 && hours > emp.target_hours_week + 10) {
         warnings.push(`${emp.name} has ${hours.toFixed(1)}h in week of ${wk} (target: ${emp.target_hours_week}h)`);
       }
       if (emp.employment_type !== 'per-diem' && emp.target_hours_week > 0) {
         const deficit = emp.target_hours_week - hours;
-        if (deficit >= 10) {
-          warnings.push(`${emp.name} is ${deficit.toFixed(1)}h under target in week of ${wk}`);
-        }
+        if (deficit >= 10) warnings.push(`${emp.name} is ${deficit.toFixed(1)}h under target in week of ${wk}`);
       }
     }
   }
 
-  // Back-to-back weekend check
+  // ── Back-to-back weekends (alternating staff), including across the month boundary ──
+  const monthSats = [...new Set(dates.filter(isWeekendDate).map(weekendSat))].sort();
+  const allSats = [addDays(monthSats[0] ?? dates[0], -7), ...monthSats, addDays(monthSats[monthSats.length - 1] ?? dates[0], 7)];
+  const workedAny = new Map<number, Set<string>>();
+  for (const a of [...result, ...adjacent]) {
+    if (!workedAny.has(a.employee_id)) workedAny.set(a.employee_id, new Set());
+    workedAny.get(a.employee_id)!.add(a.date);
+  }
   for (const emp of employees) {
-    const empDates = assignedDates.get(emp.id)!;
-    if (!empDates) continue;
-    for (let i = 0; i < weekendSatsList.length - 1; i++) {
-      const sat1 = weekendSatsList[i], sat2 = weekendSatsList[i + 1];
-      const worked1 = empDates.has(sat1) || empDates.has(addDays(sat1, 1));
-      const worked2 = empDates.has(sat2) || empDates.has(addDays(sat2, 1));
-      if (worked1 && worked2 && getWeekendAvailability(emp.id, constraintMap) === 'alternating') {
+    if (getWeekendAvailability(emp.id, constraintMap) !== 'alternating') continue;
+    const worked = workedAny.get(emp.id);
+    if (!worked) continue;
+    const workedWeekend = (sat: string) => worked.has(sat) || worked.has(addDays(sat, 1));
+    for (let i = 0; i < allSats.length - 1; i++) {
+      const sat1 = allSats[i], sat2 = allSats[i + 1];
+      // Only report pairs that involve at least one day of this month
+      const touches = [sat1, addDays(sat1, 1), sat2, addDays(sat2, 1)].some(d => d.startsWith(month)
+        && workingOn(emp.id, d));
+      if (touches && workedWeekend(sat1) && workedWeekend(sat2)) {
         warnings.push(`SCHEDULE ERROR: ${emp.name} works back-to-back weekends (${sat1} and ${sat2})`);
       }
     }
   }
 
-  // Shifts with zero coverage
+  // ── Shifts with zero coverage ──
   for (const dateStr of dates) {
     for (const shift of shifts) {
       if (!result.some(r => r.shift_id === shift.id && r.date === dateStr)) {
@@ -673,7 +697,24 @@ export function analyzeSchedule(month: string): { warnings: string[] } {
     }
   }
 
-  return { warnings: groupWarningsByShift(warnings) };
+  return warnings;
+}
+
+// ─── Analyze existing schedule for warnings ───
+
+export function analyzeSchedule(month: string): { warnings: string[] } {
+  const inputs = loadWarningInputs(month);
+  const assignments = db.prepare(`
+    SELECT sa.employee_id, sa.shift_id, sa.date, sa.station_id
+    FROM schedule_assignments sa
+    JOIN employees e ON sa.employee_id = e.id
+    WHERE sa.date LIKE ? || '%'
+  `).all(month) as Assignment[];
+
+  if (assignments.length === 0) {
+    return { warnings: ['No assignments found for this month'] };
+  }
+  return { warnings: groupWarningsByShift(computeWarnings({ ...inputs, assignments })) };
 }
 
 // ─── Main Generator ───
@@ -2182,7 +2223,6 @@ export function generateSchedule(month: string, options: GenerateOptions = {}): 
     // MULTI-PASS OPTIMIZER
     // ══════════════════════════════════════════════════════════════
 
-    let bestPassWarnings: string[] = [];
 
     for (let passIdx = 0; passIdx < NUM_STATION_PASSES; passIdx++) {
       // Reset all station assignments for this pass
@@ -2888,180 +2928,6 @@ export function generateSchedule(month: string, options: GenerateOptions = {}): 
         }
       }
 
-      // ── Generate warnings for this pass ──
-      const passWarnings: string[] = [];
-
-      for (const [, group] of shiftDateGroups) {
-        const shiftName = shifts.find(s => s.id === group[0].shift_id)?.name?.toLowerCase() ?? '';
-        const shiftLabel = shifts.find(s => s.id === group[0].shift_id)?.name ?? 'Unknown';
-        const date = group[0].date;
-        const isAMShift = shiftName === 'am';
-
-        for (const station of realStations) {
-          const stationAssignees = group.filter(a => a.station_id === station.id);
-          const minNeeded = getMinStaff(station, shiftName);
-
-          // CRITICAL: understaffed (AM only — PM/Night have too few staff to fill every station)
-          if (isAMShift && stationAssignees.length < minNeeded) {
-            const dow = getDow(date);
-            const isWkend = dow === 0 || dow === 6;
-            const isHemaOrChem = station.name === 'Hematology/UA' || station.name === 'Chemistry';
-            if (!(isWkend && isHemaOrChem)) {
-              passWarnings.push(`CRITICAL: ${station.name} needs ${minNeeded} staff but only ${stationAssignees.length} assigned on ${date} (${shiftLabel})`);
-            }
-          }
-
-          // WARNING: overstaffed (beyond overflow cap) — skip for partial PTO stations
-          // where the extra person is intentional coverage for the departing employee
-          const hasPartialHere = stationAssignees.some(a => partialPTOSet.has(`${a.employee_id}-${date}`));
-          if (stationAssignees.length > getMaxStaff(station, shiftName) && !hasPartialHere) {
-            passWarnings.push(`WARNING: ${station.name} has ${stationAssignees.length} staff (max ${getMaxStaff(station, shiftName)}) on ${date} (${shiftLabel})`);
-          }
-
-          // SUGGESTION: overflow CLS at Chem/Hema (2 CLS = extra help, not required)
-          if (isOverflowStation(station)) {
-            const clsHere = stationAssignees.filter(a => isCLSRole(a.employee_id, empRoleMap)).length;
-            if (clsHere > getCLSNeeded(station, shiftName)) {
-              const extraCLS = stationAssignees.filter(a => isCLSRole(a.employee_id, empRoleMap));
-              const extraName = extraCLS.length > 0 ? extraCLS[extraCLS.length - 1] : null;
-              if (extraName) {
-                const name = employees.find(e => e.id === extraName.employee_id)?.name ?? 'CLS';
-                passWarnings.push(`SUGGESTION: ${name} is extra CLS at ${station.name} on ${date} (${shiftLabel}) — can be moved to another station if needed`);
-              }
-            }
-          }
-
-          if (stationAssignees.length > 0) {
-            // PIVOTAL: no MLT at require_cls station
-            if (station.require_cls === 1) {
-              const hasMLT = stationAssignees.some(a => empRoleMap.get(a.employee_id) === 'mlt');
-              if (!hasMLT) {
-                const dow = getDow(date);
-                const isWeekend = dow === 0 || dow === 6;
-                const isHemaOrChem = station.name === 'Hematology/UA' || station.name === 'Chemistry';
-                if (!(isWeekend && isHemaOrChem)) {
-                  passWarnings.push(`PIVOTAL: ${station.name} has no MLT assigned on ${date} (${shiftLabel})`);
-                }
-              }
-            }
-
-            // PIVOTAL: no CLS at require_cls station
-            if (isAMShift && station.require_cls === 1) {
-              const hasCLS = stationAssignees.some(a => isCLSRole(a.employee_id, empRoleMap));
-              if (!hasCLS) {
-                passWarnings.push(`CRITICAL: ${station.name} has no CLS assigned on ${date} (${shiftLabel})`);
-              }
-            }
-          }
-        }
-      }
-
-      // Station-level warnings
-      for (const station of realStations) {
-        const qualifiedEmps = employees.filter(e => empStationMap.get(e.id)?.includes(station.id));
-        if (qualifiedEmps.length === 0) {
-          passWarnings.push(`Station "${station.name}" has no qualified employees assigned`);
-        }
-        const qualifiedIds = qualifiedEmps.map(e => e.id);
-        if (qualifiedIds.length <= 1 && qualifiedIds.length > 0) {
-          const name = employees.find(e => e.id === qualifiedIds[0])?.name;
-          passWarnings.push(`CRITICAL: ${name} is the ONLY person qualified for ${station.name} — no backup`);
-        }
-      }
-
-      // Partial PTO coverage warnings — flag stations where the only person has partial PTO
-      // and nobody else was assigned to cover the rest of the shift
-      for (const [, group] of shiftDateGroups) {
-        const date = group[0].date;
-        const shiftLabel = shifts.find(s => s.id === group[0].shift_id)?.name ?? 'Unknown';
-        for (const station of realStations) {
-          const stationAssignees = group.filter(a => a.station_id === station.id);
-          if (stationAssignees.length === 0) continue;
-          const partialEmps = stationAssignees.filter(a => partialPTOSet.has(`${a.employee_id}-${date}`));
-          if (partialEmps.length === 0) continue;
-          // Role-aware: MLT leaving needs MLT cover, CLS needs CLS/admin
-          const pRole = empRoleMap.get(partialEmps[0].employee_id);
-          const fullCoverageEmps = stationAssignees.filter(a => {
-            if (partialPTOSet.has(`${a.employee_id}-${date}`)) return false;
-            const r = empRoleMap.get(a.employee_id);
-            if (pRole === 'mlt') return r === 'mlt';
-            return r === 'cls' || r === 'admin';
-          });
-          // Check against station minimum — not just "any cover exists"
-          const sName = shifts.find(s => s.id === group[0].shift_id)?.name?.toLowerCase() ?? '';
-          const warnMinNeeded = pRole === 'mlt'
-            ? getMLTSlots(station, sName)
-            : getCLSNeeded(station, sName);
-          if (fullCoverageEmps.length >= warnMinNeeded) continue;
-          {
-            const names = partialEmps.map(a => employees.find(e => e.id === a.employee_id)?.name ?? `#${a.employee_id}`).join(', ');
-            const diagInfo = ptoCoverageDiag?.get(`${station.id}-${date}`) ?? '';
-            passWarnings.push(`CRITICAL: ${station.name} on ${date} — ${names} has partial PTO with no coverage for the remainder of the shift${diagInfo ? ` [DEBUG: ${diagInfo}]` : ''} (${shiftLabel})`);
-          }
-        }
-      }
-
-      // AM MLT overflow — detect MLTs on AM that couldn't get a bench station
-      // Aggregate per-employee instead of per-day to reduce noise
-      const amShift = shifts.find(s => s.name.toLowerCase() === 'am');
-      if (amShift) {
-        const mltStations = realStations.filter(s => s.require_cls === 1);
-        // Find AM dates missing an MLT at a bench station
-        const datesNeedingMLT: string[] = [];
-        for (const [, group] of shiftDateGroups) {
-          if (group[0].shift_id !== amShift.id) continue;
-          for (const station of mltStations) {
-            const stationAssignees = group.filter(a => a.station_id === station.id);
-            const hasMLT = stationAssignees.some(a => empRoleMap.get(a.employee_id) === 'mlt');
-            if (!hasMLT && stationAssignees.length > 0) {
-              datesNeedingMLT.push(group[0].date);
-              break;
-            }
-          }
-        }
-        // Aggregate: per-MLT, collect all dates they have no bench station
-        const mltNoBenchDates = new Map<number, string[]>();
-        for (const [, group] of shiftDateGroups) {
-          if (group[0].shift_id !== amShift.id) continue;
-          const date = group[0].date;
-          for (const a of group) {
-            if (empRoleMap.get(a.employee_id) !== 'mlt') continue;
-            const stationId = a.station_id;
-            const isOnBench = stationId !== null && realStations.some(s => s.id === stationId);
-            if (!isOnBench) {
-              const dates = mltNoBenchDates.get(a.employee_id) ?? [];
-              dates.push(date);
-              mltNoBenchDates.set(a.employee_id, dates);
-            }
-          }
-        }
-        for (const [empId, dates] of mltNoBenchDates) {
-          const empName = employees.find(e => e.id === empId)?.name ?? `Employee #${empId}`;
-          const suggestions = datesNeedingMLT.filter(d => !dates.includes(d)).slice(0, 3).join(', ');
-          if (suggestions) {
-            passWarnings.push(`SUGGESTION: ${empName} (MLT) has no bench station on ${dates.length} AM days — consider moving to ${suggestions} which need MLT coverage`);
-          } else {
-            passWarnings.push(`SUGGESTION: ${empName} (MLT) has no bench station on ${dates.length} AM days — all bench stations already have MLT coverage`);
-          }
-        }
-      }
-
-      // Time-off conflicts (only full-day PTO)
-      for (const to of timeOff) {
-        if (to.off_type !== 'full') continue;
-        const empStations = empStationMap.get(to.employee_id) ?? [];
-        const empName = employees.find(e => e.id === to.employee_id)?.name ?? `Employee #${to.employee_id}`;
-        for (const stationId of empStations) {
-          const station = realStations.find(s => s.id === stationId);
-          if (!station) continue;
-          const others = employees.filter(e => e.id !== to.employee_id && empStationMap.get(e.id)?.includes(stationId));
-          const othersWorking = others.filter(e => result.some(r => r.employee_id === e.id && r.date === to.date));
-          if (othersWorking.length === 0) {
-            passWarnings.push(`CRITICAL: ${empName} is off ${to.date} but no other ${station.name}-qualified employee is scheduled — deny time-off or reassign coverage`);
-          }
-        }
-      }
-
       // Score this pass
       const passScore = scorePass(result, stations, shifts, empRoleMap);
       // Lexicographic: criticals, then pivotals, then preference fit (only breaks ties).
@@ -3069,7 +2935,6 @@ export function generateSchedule(month: string, options: GenerateOptions = {}): 
           || (passScore.total === bestScore && passScore.rotationPenalty < bestPrefPenalty - 1e-9)) {
         bestScore = passScore.total;
         bestPrefPenalty = passScore.rotationPenalty;
-        bestPassWarnings = [...passWarnings];
         bestStationAssignments = new Map();
         for (const a of result) {
           if (a.station_id !== null) {
@@ -3078,9 +2943,6 @@ export function generateSchedule(month: string, options: GenerateOptions = {}): 
         }
       }
     } // end multi-pass loop
-
-    // Merge best pass's warnings
-    warnings.push(...bestPassWarnings);
 
     // Apply best station assignments
     if (bestStationAssignments) {
@@ -3266,52 +3128,12 @@ export function generateSchedule(month: string, options: GenerateOptions = {}): 
 
 
   // ═══════════════════════════════════════════════════════════════
-  // PHASE 4: Warnings
+  // PHASE 4: Warnings — computed from the FINAL assignments (after Phase 3b), with the
+  // same rules as analyzeSchedule(), so what generate reports matches GET /warnings.
+  // `warnings` already holds generator-only notes (e.g. people removed as unplaceable).
   // ═══════════════════════════════════════════════════════════════
 
-  for (const emp of employees) {
-    // Admins are excluded from staffing warnings
-    if (emp.role === 'admin') continue;
-
-    for (const wk of weekNumbers) {
-      const key = `${emp.id}-${wk}`;
-      const hours = weekHours.get(key) ?? 0;
-
-      // Only warn if significantly over (extra full day) or under (missed full day)
-      if (emp.target_hours_week > 0 && hours > emp.target_hours_week + 10) {
-        warnings.push(`${emp.name} has ${hours.toFixed(1)}h in week of ${wk} (target: ${emp.target_hours_week}h)`);
-      }
-
-      if (emp.employment_type !== 'per-diem' && emp.target_hours_week > 0) {
-        const deficit = emp.target_hours_week - hours;
-        if (deficit >= 10) {
-          warnings.push(`${emp.name} is ${deficit.toFixed(1)}h under target in week of ${wk}`);
-        }
-      }
-    }
-  }
-
-  // Back-to-back weekend check
-  for (const emp of employees) {
-    const empDates = assignedDates.get(emp.id)!;
-    for (let i = 0; i < weekendSats.length - 1; i++) {
-      const sat1 = weekendSats[i], sat2 = weekendSats[i + 1];
-      const worked1 = empDates.has(sat1) || empDates.has(addDays(sat1, 1));
-      const worked2 = empDates.has(sat2) || empDates.has(addDays(sat2, 1));
-      if (worked1 && worked2 && getWeekendAvailability(emp.id, constraintMap) === 'alternating') {
-        warnings.push(`SCHEDULE ERROR: ${emp.name} works back-to-back weekends (${sat1} and ${sat2})`);
-      }
-    }
-  }
-
-  // Shifts with zero coverage
-  for (const dateStr of dates) {
-    for (const shift of shifts) {
-      if (!result.some(r => r.shift_id === shift.id && r.date === dateStr)) {
-        warnings.push(`CRITICAL: No coverage for ${shift.name} shift on ${dateStr}`);
-      }
-    }
-  }
+  warnings.push(...computeWarnings({ ...loadWarningInputs(month), assignments: result }));
 
   if (result.length === 0) {
     warnings.push('No assignments generated — check employee constraints and availability');
@@ -3320,7 +3142,7 @@ export function generateSchedule(month: string, options: GenerateOptions = {}): 
   // ── Final validation summary ──
   const criticalCount = warnings.filter(w => w.startsWith('CRITICAL:')).length;
   if (criticalCount > 0) {
-    warnings.unshift(`⚠ ${criticalCount} critical issue(s) remain after ${25} optimization passes — these require manual fixes or additional staff`);
+    warnings.unshift(`⚠ ${criticalCount} critical issue(s) remain after ${NUM_STATION_PASSES} optimization passes — these require manual fixes or additional staff`);
   }
 
   return { assignments: result, warnings: groupWarningsByShift(warnings) };

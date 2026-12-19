@@ -135,7 +135,7 @@ describe('schedule API: generate and warnings', () => {
     assert.equal(n, r.json.inserted);
   });
 
-  it('PTO added after a schedule exists is flagged by warnings', { todo: 'time-off POST leaves the assignment in place and analyzeSchedule never checks it' }, async () => {
+  it('PTO added after a schedule exists is flagged by warnings', async () => {
     const row = one<{ employee_id: number; date: string }>(
       "SELECT sa.employee_id, sa.date FROM schedule_assignments sa JOIN employees e ON e.id = sa.employee_id WHERE sa.date = '2026-12-08' AND e.role = 'cls' LIMIT 1");
     await api('POST', '/api/time-off', { employee_id: row.employee_id, dates: [row.date], off_type: 'full' });
