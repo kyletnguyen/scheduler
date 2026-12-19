@@ -59,7 +59,22 @@ router.post('/', (req, res) => {
      ORDER BY t.date`
   ).all(employee_id, ...dates);
 
-  res.status(201).json(entries);
+  // Existing assignments on these dates. They are kept (the manager decides what to do);
+  // GET /api/schedule/warnings flags each one as a CRITICAL until it is resolved.
+  // Partial-day PTO still works part of the shift, so only full days are conflicts.
+  const conflicts = off_type === 'full'
+    ? db.prepare(
+      `SELECT sa.id, sa.employee_id, sa.date, sa.shift_id, s.name AS shift_name,
+              sa.station_id, st.name AS station_name, st.abbr AS station_abbr
+       FROM schedule_assignments sa
+       JOIN shifts s ON s.id = sa.shift_id
+       LEFT JOIN stations st ON st.id = sa.station_id
+       WHERE sa.employee_id = ? AND sa.date IN (${dates.map(() => '?').join(',')})
+       ORDER BY sa.date`
+    ).all(employee_id, ...dates)
+    : [];
+
+  res.status(201).json({ entries, conflicts });
 });
 
 // Clear all time-off for an employee in a month

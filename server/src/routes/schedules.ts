@@ -13,6 +13,63 @@ const assignmentSchema = z.object({
   force: z.boolean().optional(),
 });
 
+// ─── Manual-edit validation ───
+
+interface StationRow { id: number; name: string; require_cls: number; is_active: number }
+
+/**
+ * Can this employee be placed at this station? Mirrors the generator's rules:
+ * - the employee must be qualified (employee_stations); someone with no qualifications
+ *   at all is treated as qualified for every bench station (supervisors: every station);
+ * - an MLT may not work a CLS-only bench station (require_cls = 0, e.g. Blood Bank).
+ * Returns { status, error } when the placement is not allowed, otherwise null.
+ */
+function stationPlacementError(employeeId: number, stationId: number | null | undefined): { status: number; error: string } | null {
+  if (stationId == null) return null;
+  const emp = db.prepare('SELECT id, name, role FROM employees WHERE id = ?').get(employeeId) as
+    { id: number; name: string; role: string } | undefined;
+  if (!emp) return { status: 404, error: 'Employee not found' };
+  const station = db.prepare('SELECT id, name, require_cls, is_active FROM stations WHERE id = ?').get(stationId) as StationRow | undefined;
+  if (!station || !station.is_active) return { status: 400, error: 'Station not found' };
+
+  const quals = (db.prepare(`
+    SELECT es.station_id FROM employee_stations es JOIN stations s ON s.id = es.station_id
+    WHERE es.employee_id = ? AND s.is_active = 1
+  `).all(employeeId) as { station_id: number }[]).map(r => r.station_id);
+  const isAdminStation = station.name === 'Admin';
+  const qualified = quals.length > 0
+    ? quals.includes(station.id)
+    : (emp.role === 'admin' || !isAdminStation);
+  if (!qualified) return { status: 400, error: `${emp.name} is not qualified for ${station.name}` };
+
+  if (emp.role === 'mlt' && !isAdminStation && station.require_cls === 0) {
+    return { status: 400, error: `${station.name} is CLS-only — an MLT can't be assigned there` };
+  }
+  return null;
+}
+
+/** Blocked weekday or custom-blocked date for this employee, as a message (null if free). */
+function blockedDayReason(employeeId: number, date: string): string | null {
+  const [y, m, d] = date.split('-').map(Number);
+  const dow = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+  const rules = db.prepare(
+    "SELECT rule_type, rule_value FROM employee_constraints WHERE employee_id = ? AND rule_type IN ('blocked_day', 'custom_block')"
+  ).all(employeeId) as { rule_type: string; rule_value: string }[];
+  const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+  for (const r of rules) {
+    if (r.rule_type === 'blocked_day' && Number(r.rule_value) === dow) {
+      return `Employee does not work ${dayNames[dow]}s (blocked day) — pass force: true to override`;
+    }
+    if (r.rule_type === 'custom_block') {
+      try {
+        const { start, end } = JSON.parse(r.rule_value);
+        if (date >= start && date <= end) return `Employee is blocked ${start} to ${end} — pass force: true to override`;
+      } catch { /* ignore malformed rule */ }
+    }
+  }
+  return null;
+}
+
 // Get all assignments for a month
 router.get('/', (req, res) => {
   const month = req.query.month as string; // YYYY-MM
@@ -45,6 +102,11 @@ router.post('/', (req, res) => {
 
   const { employee_id, shift_id, date, station_id, force } = parsed.data;
 
+  const stationError = stationPlacementError(employee_id, station_id);
+  if (stationError) {
+    return res.status(stationError.status).json({ error: stationError.error });
+  }
+
   // Check time-off conflict (only full-day PTO blocks assignment; partial PTO still works)
   const timeOff = db.prepare(
     "SELECT id, off_type FROM time_off WHERE employee_id = ? AND date = ?"
@@ -61,6 +123,12 @@ router.post('/', (req, res) => {
 
   if (existing) {
     return res.status(409).json({ error: 'Employee already assigned on this date' });
+  }
+
+  // Blocked weekday / custom block (skip if forced)
+  if (!force) {
+    const blocked = blockedDayReason(employee_id, date);
+    if (blocked) return res.status(409).json({ error: blocked });
   }
 
   // Check weekend rotation (skip if forced)
@@ -369,11 +437,16 @@ router.patch('/:id', (req, res) => {
   if (!parsed.success) {
     return res.status(400).json({ error: parsed.error.flatten() });
   }
-  const result = db.prepare('UPDATE schedule_assignments SET station_id = ? WHERE id = ?')
-    .run(parsed.data.station_id, req.params.id);
-  if (result.changes === 0) {
+  const current = db.prepare('SELECT id, employee_id FROM schedule_assignments WHERE id = ?').get(req.params.id) as
+    { id: number; employee_id: number } | undefined;
+  if (!current) {
     return res.status(404).json({ error: 'Assignment not found' });
   }
+  const stationError = stationPlacementError(current.employee_id, parsed.data.station_id);
+  if (stationError) {
+    return res.status(stationError.status).json({ error: stationError.error });
+  }
+  db.prepare('UPDATE schedule_assignments SET station_id = ? WHERE id = ?').run(parsed.data.station_id, current.id);
   const updated = db.prepare(`
     SELECT sa.id, sa.employee_id, sa.shift_id, sa.date, sa.station_id,
            e.name as employee_name, e.employment_type,
@@ -400,10 +473,15 @@ router.post('/swap', (req, res) => {
   }
   const { assignment_a, assignment_b } = parsed.data;
 
-  const a = db.prepare('SELECT id, station_id FROM schedule_assignments WHERE id = ?').get(assignment_a) as any;
-  const b = db.prepare('SELECT id, station_id FROM schedule_assignments WHERE id = ?').get(assignment_b) as any;
+  const a = db.prepare('SELECT id, employee_id, station_id FROM schedule_assignments WHERE id = ?').get(assignment_a) as any;
+  const b = db.prepare('SELECT id, employee_id, station_id FROM schedule_assignments WHERE id = ?').get(assignment_b) as any;
   if (!a || !b) {
     return res.status(404).json({ error: 'Assignment not found' });
+  }
+  // Each person takes the other's station — both moves must be allowed
+  const swapError = stationPlacementError(a.employee_id, b.station_id) ?? stationPlacementError(b.employee_id, a.station_id);
+  if (swapError) {
+    return res.status(swapError.status).json({ error: swapError.error });
   }
 
   db.transaction(() => {

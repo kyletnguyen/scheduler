@@ -101,28 +101,56 @@ describe('schedule API: manual assignments', () => {
     assert.equal(forced.status, 201);
   });
 
-  it('refuses to put an MLT on Blood Bank (CLS-only)', { todo: 'POST/PATCH never check role vs station' }, async () => {
+  it('refuses to put an MLT on Blood Bank (CLS-only)', async () => {
     const r = await api('POST', '/api/schedule', { employee_id: empId('Nancy'), shift_id: amShift(), date: '2026-09-16', station_id: stnId('BB') });
     assert.equal(r.status, 400);
   });
 
-  it('refuses a station the person is not qualified for', { todo: 'no qualification check on manual edits' }, async () => {
+  it('refuses a station the person is not qualified for', async () => {
     const r = await api('POST', '/api/schedule', { employee_id: empId('Julie'), shift_id: amShift(), date: '2026-09-17', station_id: stnId('BB') });
     assert.equal(r.status, 400);
   });
 
-  it('PATCH (move to another station) enforces role and qualification', { todo: 'PATCH accepts any station id' }, async () => {
+  it('PATCH (move to another station) enforces role and qualification', async () => {
     const c = await api('POST', '/api/schedule', { employee_id: empId('Heather'), shift_id: amShift(), date: '2026-09-18', station_id: stnId('CH') });
     const r = await api('PATCH', `/api/schedule/${c.json.id}`, { station_id: stnId('BB') });
     assert.equal(r.status, 400);
   });
 
-  it('refuses a blocked weekday', { todo: 'manual POST ignores blocked_day rules' }, async () => {
+  it('refuses a blocked weekday', async () => {
     const id = empId('Khin'); // weekend-only (Mon–Fri blocked)
     const d = '2026-09-22';
     assert.ok(dow(d) >= 1 && dow(d) <= 5);
     const r = await api('POST', '/api/schedule', { employee_id: id, shift_id: amShift(), date: d, station_id: stnId('MC') });
     assert.equal(r.status, 409);
+  });
+});
+
+describe('schedule API: swaps, per-person view, time-off conflicts', () => {
+  it('swap enforces role and qualification for both people', async () => {
+    const d = '2026-09-23';
+    const mlt = await api('POST', '/api/schedule', { employee_id: empId('Heather'), shift_id: amShift(), date: d, station_id: stnId('CH') });
+    const cls = await api('POST', '/api/schedule', { employee_id: empId('Randy'), shift_id: amShift(), date: d, station_id: stnId('BB') });
+    assert.equal(mlt.status, 201);
+    assert.equal(cls.status, 201);
+    const r = await api('POST', '/api/schedule/swap', { assignment_a: mlt.json.id, assignment_b: cls.json.id });
+    assert.equal(r.status, 400); // Heather (MLT) can't take Blood Bank
+  });
+
+  it('time-off POST keeps existing assignments and lists them as conflicts', async () => {
+    const id = empId('Gaby');
+    const r = await api('POST', '/api/time-off', { employee_id: id, dates: ['2026-09-15', '2026-09-16'], off_type: 'full' });
+    assert.equal(r.status, 201);
+    assert.equal(r.json.entries.length, 2);
+    assert.deepEqual(r.json.conflicts.map((c: any) => c.date), ['2026-09-15']);
+    assert.ok(one('SELECT id FROM schedule_assignments WHERE employee_id = ? AND date = ?', id, '2026-09-15'));
+  });
+
+  it('warnings flag an MLT with no CLS or supervisor at a weekday AM bench', async () => {
+    const d = '2027-03-03'; // Wednesday, nothing else scheduled that month
+    assert.equal((await api('POST', '/api/schedule', { employee_id: empId('Nancy'), shift_id: amShift(), date: d, station_id: stnId('MC') })).status, 201);
+    const w = await api('GET', '/api/schedule/warnings?month=2027-03');
+    assert.ok(w.json.warnings.some((x: string) => x.startsWith('CRITICAL') && x.includes('Nancy') && x.includes(d)));
   });
 });
 
@@ -155,7 +183,7 @@ describe('schedule API: generate and warnings', () => {
 });
 
 describe('desktop safety', () => {
-  it('server only listens on the loopback interface', { todo: 'app.listen(PORT) binds every interface; reachable from the network' }, async () => {
+  it('server only listens on the loopback interface', async () => {
     const mod = await import('../src/index.js');
     const s = mod.startServer() as unknown as Server;
     await new Promise(r => s.once('listening', r));
@@ -164,7 +192,7 @@ describe('desktop safety', () => {
     assert.ok(['127.0.0.1', '::1'].includes(addr), `bound to ${addr}`);
   });
 
-  it('other websites cannot call the API (CORS)', { todo: 'cors() allows every origin, so any page in the browser can call /api/reset-seed' }, async () => {
+  it('other websites cannot call the API (CORS)', async () => {
     const r = await fetch(base + '/api/employees', { method: 'OPTIONS', headers: { Origin: 'https://example.com', 'Access-Control-Request-Method': 'POST' } });
     assert.notEqual(r.headers.get('access-control-allow-origin'), '*');
   });

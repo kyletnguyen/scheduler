@@ -15,9 +15,29 @@ import stationsRouter from './routes/stations.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const app = express();
-const PORT = process.env.PORT || 3001;
+const PORT = Number(process.env.PORT ?? 3001);
+// Loopback only by default: this is a desktop app and the API has no auth.
+// (SCHEDULER_HOST rather than HOST, which some shells set to the machine's hostname.)
+const HOST = process.env.SCHEDULER_HOST || '127.0.0.1';
 
-app.use(cors());
+// Only the app itself (Electron / built client on :3001) and the Vite dev server (:5173)
+// may call the API from a browser.
+const ALLOWED_PORTS = new Set(['3001', '5173', String(PORT)]);
+const isAllowedOrigin = (origin: string | undefined) => {
+  if (!origin) return true; // same-origin GETs, curl, Electron main process
+  const m = /^http:\/\/(localhost|127\.0\.0\.1|\[::1\]):(\d+)$/.exec(origin);
+  return !!m && ALLOWED_PORTS.has(m[2]);
+};
+
+// CORS alone only hides responses; a cross-site "simple" POST (e.g. /api/reset-seed)
+// would still execute. Refuse any API request that carries a foreign Origin.
+app.use('/api', (req, res, next) => {
+  if (!isAllowedOrigin(req.headers.origin)) {
+    return res.status(403).json({ error: 'Origin not allowed' });
+  }
+  next();
+});
+app.use(cors({ origin: (origin, cb) => cb(null, isAllowedOrigin(origin)) }));
 app.use(express.json());
 
 // Run migrations on startup
@@ -86,9 +106,12 @@ app.get('*', (_req, res) => {
 app.use(errorHandler);
 
 export function startServer() {
-  return app.listen(PORT, () => {
-    console.log(`Server running on http://localhost:${PORT}`);
+  const server = app.listen(PORT, HOST, () => {
+    const addr = server.address();
+    const port = addr && typeof addr === 'object' ? addr.port : PORT;
+    console.log(`Server running on http://${HOST}:${port}`);
   });
+  return server;
 }
 
 // Only auto-start when run directly (not when imported by Electron)
