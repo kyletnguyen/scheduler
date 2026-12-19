@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect } from 'react';
 import type { Station } from '../../types';
-import type { StationDisplay } from '../../utils/stationStyles';
+import { getStationStyle, tintFromColor, type StationDisplay } from '../../utils/stationStyles';
 
 interface Props {
   station: Station;
@@ -13,6 +13,10 @@ export default function StationStyleEditor({ station, currentStyle, onSave, onCl
   const [color, setColor] = useState(currentStyle.color);
   const [abbr, setAbbr] = useState(currentStyle.abbr);
   const panelRef = useRef<HTMLDivElement>(null);
+  const validColor = /^#[0-9a-fA-F]{6}$/.test(color);
+  const preview = getStationStyle({ ...station, color: validColor ? color : currentStyle.color, abbr });
+  // Known stations (by abbreviation) use the fixed schedule palette; others get a tint of their color.
+  const usesPalette = validColor && preview.bg !== tintFromColor(color).bg;
 
   useEffect(() => {
     function handleClickOutside(e: MouseEvent) {
@@ -42,10 +46,10 @@ export default function StationStyleEditor({ station, currentStyle, onSave, onCl
         {/* Preview */}
         <div className="flex items-center gap-2 mb-4 p-3 bg-gray-50 rounded-lg">
           <span
-            className="w-8 h-6 rounded text-xs font-bold flex items-center justify-center text-white shadow-sm"
-            style={{ backgroundColor: color }}
+            className="min-w-8 px-1 h-6 rounded text-xs font-bold flex items-center justify-center"
+            style={{ backgroundColor: preview.bg, color: preview.fg }}
           >
-            {abbr}
+            {preview.code}
           </span>
           <span className="text-sm text-gray-600">{station.name}</span>
         </div>
@@ -84,6 +88,12 @@ export default function StationStyleEditor({ station, currentStyle, onSave, onCl
             className="flex-1 border border-gray-300 rounded-md px-3 py-1.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-400 focus:border-transparent"
           />
         </div>
+
+        {usesPalette && (
+          <p className="text-xs text-gray-600 -mt-2 mb-4">
+            This station uses the standard schedule palette (so the grid and printed sheet match); the color applies to other stations.
+          </p>
+        )}
 
         {/* Actions */}
         <div className="flex justify-end gap-2">

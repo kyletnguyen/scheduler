@@ -25,7 +25,7 @@ const ROLE_PILL: Record<string, { label: string; className: string }> = {
 function RolePill({ role }: { role: string }) {
   const info = ROLE_PILL[role] ?? { label: role.toUpperCase(), className: 'bg-gray-100 text-gray-700 border-gray-200' };
   return (
-    <span className={`inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-bold border ${info.className}`}>
+    <span className={`inline-flex items-center px-1.5 py-0.5 rounded text-xs font-bold border ${info.className}`}>
       {info.label}
     </span>
   );
@@ -73,10 +73,10 @@ export default function AssignmentActionsModal({
           <div className="flex items-center gap-2 mb-1">
             {currentStationDisplay && (
               <span
-                className="w-7 h-5 rounded text-[10px] font-bold flex items-center justify-center text-white"
-                style={{ backgroundColor: currentStationDisplay.color }}
+                className="min-w-7 px-1 h-6 rounded text-xs font-bold flex items-center justify-center"
+                style={{ backgroundColor: currentStationDisplay.bg, color: currentStationDisplay.fg }}
               >
-                {currentStationDisplay.abbr}
+                {currentStationDisplay.code}
               </span>
             )}
             <h3 className="text-sm font-semibold text-gray-800">{employee.name}</h3>
@@ -142,7 +142,7 @@ export default function AssignmentActionsModal({
                   onClick={() => onChangeStation(null)}
                   className={`w-full text-left px-3 py-2 rounded-lg hover:bg-gray-100 transition-colors flex items-center gap-2 ${assignment.station_id == null ? 'bg-gray-50' : ''}`}
                 >
-                  <span className="w-7 h-5 rounded text-[10px] font-bold flex items-center justify-center bg-gray-300 text-gray-600">—</span>
+                  <span className="w-7 h-5 rounded text-xs font-bold flex items-center justify-center bg-gray-200 text-gray-700">—</span>
                   <span className="text-sm text-gray-700">No station</span>
                 </button>
                 {qualifiedStations.map((s) => {
@@ -158,10 +158,10 @@ export default function AssignmentActionsModal({
                       }`}
                     >
                       <span
-                        className="w-7 h-5 rounded text-[10px] font-bold flex items-center justify-center text-white"
-                        style={{ backgroundColor: display.color }}
+                        className="min-w-7 px-1 h-6 rounded text-xs font-bold flex items-center justify-center"
+                        style={{ backgroundColor: display.bg, color: display.fg }}
                       >
-                        {display.abbr}
+                        {display.code}
                       </span>
                       <span className="text-sm text-gray-700 flex-1">{s.name}</span>
                       {isCurrent && <span className="text-[10px] text-blue-600 font-medium">Current</span>}
@@ -193,13 +193,13 @@ export default function AssignmentActionsModal({
                     >
                       {otherStation ? (
                         <span
-                          className="w-7 h-5 rounded text-[10px] font-bold flex items-center justify-center text-white"
-                          style={{ backgroundColor: otherStation.color }}
+                          className="min-w-7 px-1 h-6 rounded text-xs font-bold flex items-center justify-center"
+                          style={{ backgroundColor: otherStation.bg, color: otherStation.fg }}
                         >
-                          {otherStation.abbr}
+                          {otherStation.code}
                         </span>
                       ) : (
-                        <span className="w-7 h-5 rounded text-[10px] font-bold flex items-center justify-center bg-gray-300 text-gray-600">—</span>
+                        <span className="w-7 h-5 rounded text-xs font-bold flex items-center justify-center bg-gray-200 text-gray-700">—</span>
                       )}
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center gap-1.5">

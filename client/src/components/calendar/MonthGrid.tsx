@@ -1,28 +1,72 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { jsPDF } from 'jspdf';
-import autoTable from 'jspdf-autotable';
+import { useQueryClient } from '@tanstack/react-query';
 import { format, startOfMonth, endOfMonth, eachDayOfInterval, getDay, addMonths, subMonths, addDays as addDaysFns, subDays } from 'date-fns';
 import { useSchedule, useShifts, useWarnings, useDeleteAssignment, useUpdateAssignment, useSwapAssignments, useGenerateSchedule } from '../../hooks/useSchedule';
 import { useEmployees } from '../../hooks/useEmployees';
 import { useTimeOff } from '../../hooks/useTimeOff';
 import { useStations, useUpdateStation } from '../../hooks/useStations';
+import { createAssignment, fetchSchedule } from '../../api/schedules';
+import { fetchTimeOff } from '../../api/timeOff';
 import AssignmentModal from './AssignmentModal';
 import AssignmentActionsModal from './AssignmentActionsModal';
 import StationStyleEditor from './StationStyleEditor';
-import type { Shift, ScheduleAssignment, Employee, Station } from '../../types';
-import { buildStationStyleMap, getStationStyle, type StationDisplay } from '../../utils/stationStyles';
+import type { Shift, ScheduleAssignment, Employee, Station, TimeOffEntry } from '../../types';
+import {
+  buildStationStyleMap, getStationStyle, chipStyle, benchShares, isAdminStation,
+  PALETTE, UI_COLORS, type StationDisplay, type Swatch,
+} from '../../utils/stationStyles';
+import { exportPostedSchedulePdf, exportPersonalSchedulesPdf, postedSheetSpillMonth } from '../../utils/schedulePdf';
 import toast from 'react-hot-toast';
 
+type ShiftFilter = 'am' | 'pm' | 'night' | 'all';
+type ShiftKey = 'am' | 'pm' | 'night';
 
-const SHIFT_ICONS: Record<string, { label: string; bg: string; text: string; rgb: [number, number, number] }> = {
-  AM:        { label: 'AM', bg: 'bg-yellow-400',   text: 'text-yellow-900', rgb: [250, 204, 21] },
-  PM:        { label: 'PM', bg: 'bg-indigo-600',  text: 'text-white', rgb: [79, 70, 229] },
-  Night:     { label: 'NS', bg: 'bg-gray-700',    text: 'text-white', rgb: [55, 65, 81] },
+const SHIFT_FILTERS: { value: ShiftFilter; label: string }[] = [
+  { value: 'am', label: 'AM' },
+  { value: 'pm', label: 'PM' },
+  { value: 'night', label: 'Night' },
+  { value: 'all', label: 'All' },
+];
+
+/** Shift name (as stored on assignments) for each shift key. */
+const SHIFT_NAME: Record<ShiftKey, string> = { am: 'AM', pm: 'PM', night: 'Night' };
+
+/** Chip for a shift when there is no station (or when working outside the home shift). */
+const SHIFT_CHIP: Record<string, { code: string; swatch: Swatch }> = {
+  AM: { code: 'AM', swatch: PALETTE.admin },
+  PM: { code: 'PM', swatch: PALETTE.pm },
+  Night: { code: 'N', swatch: PALETTE.night },
 };
+
+const FILTER_STORAGE_KEY = 'schedule-shift-filter';
+
+/** Day column width (px). 31 days + name column fit at 1280px wide. */
+const DAY_COL_W = 28;
+const NAME_COL_W = 132;
+
+function Chip({ swatch, label, title }: { swatch: Swatch; label: React.ReactNode; title?: string }) {
+  return (
+    <span
+      title={title}
+      className="inline-flex items-center justify-center h-[22px] w-[26px] rounded text-[12px] font-bold leading-none tracking-tighter whitespace-nowrap overflow-hidden"
+      style={chipStyle(swatch)}
+    >
+      {label}
+    </span>
+  );
+}
+
+function severityOf(w: string): 'critical' | 'warn' | 'info' | 'suggestion' {
+  if (w.startsWith('CRITICAL:') || w.startsWith('SCHEDULE ERROR:')) return 'critical';
+  if (w.startsWith('INFO:')) return 'info';
+  if (w.startsWith('SUGGESTION:')) return 'suggestion';
+  return 'warn';
+}
 
 export default function MonthGrid() {
   const [currentDate, setCurrentDate] = useState(new Date());
   const month = format(currentDate, 'yyyy-MM');
+  const qc = useQueryClient();
 
   const { data: assignments = [] } = useSchedule(month);
   const { data: shifts = [] } = useShifts();
@@ -44,6 +88,20 @@ export default function MonthGrid() {
 
   const [editingStation, setEditingStation] = useState<Station | null>(null);
   const [actionsModal, setActionsModal] = useState<{ assignment: ScheduleAssignment; employee: Employee } | null>(null);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [exporting, setExporting] = useState(false);
+
+  // Shift filter (default AM), remembered between visits
+  const [shiftFilter, setShiftFilterState] = useState<ShiftFilter>(() => {
+    const saved = localStorage.getItem(FILTER_STORAGE_KEY);
+    return saved === 'pm' || saved === 'night' || saved === 'all' || saved === 'am' ? saved : 'am';
+  });
+  const setShiftFilter = (f: ShiftFilter) => {
+    setShiftFilterState(f);
+    localStorage.setItem(FILTER_STORAGE_KEY, f);
+  };
+  const visibleShiftKeys: ShiftKey[] = shiftFilter === 'all' ? ['am', 'pm', 'night'] : [shiftFilter];
+  const visibleShiftNames = new Set(visibleShiftKeys.map(k => SHIFT_NAME[k]));
 
   // Sort employees: shift → role (Admin → CLS → MLT) → custom order (or alphabetical)
   const SHIFT_ORDER: Record<string, number> = { am: 0, pm: 1, night: 2, floater: 3 };
@@ -77,6 +135,10 @@ export default function MonthGrid() {
     }
     return a.name.localeCompare(b.name);
   });
+
+  // Floaters only appear in the "All" view (they have no home shift section).
+  const visibleEmployees = employees.filter(e =>
+    shiftFilter === 'all' || e.default_shift === shiftFilter);
 
   // Drag state for reordering within role groups
   const [dragEmpId, setDragEmpId] = useState<number | null>(null);
@@ -153,6 +215,7 @@ export default function MonthGrid() {
   const start = startOfMonth(currentDate);
   const end = endOfMonth(currentDate);
   const days = eachDayOfInterval({ start, end });
+  const monthIsScheduled = assignments.length > 0;
 
   // Index: employee_id -> date -> assignment
   const assignmentIndex = new Map<string, ScheduleAssignment>();
@@ -185,21 +248,15 @@ export default function MonthGrid() {
       if (w.includes(sn)) { station = sn; break; }
     }
 
-    const severity: 'critical' | 'warn' | 'info' | 'suggestion' =
-      (w.startsWith('CRITICAL:') || w.startsWith('SCHEDULE ERROR:')) ? 'critical'
-      : w.startsWith('INFO:') ? 'info'
-      : w.startsWith('SUGGESTION:') ? 'suggestion'
-      : 'warn';
-
     // Simplified message
-    let msg = w
+    const msg = w
       .replace(/^(CRITICAL|SCHEDULE ERROR|PIVOTAL|SUGGESTION|INFO): /, '')
       .replace(/on\s+\d{4}-\d{2}-\d{2}/, '')
       .replace(/\s+/g, ' ')
       .trim();
 
     if (!coverageByDate.has(date)) coverageByDate.set(date, []);
-    coverageByDate.get(date)!.push({ shift, station, severity, message: msg });
+    coverageByDate.get(date)!.push({ shift, station, severity: severityOf(w), message: msg });
   }
 
   // Cross-shift index: employees assigned to a shift different from their default
@@ -249,458 +306,89 @@ export default function MonthGrid() {
     }
   };
 
-  const handleExportPDF = () => {
+  // ── Remove with Undo ──
+  const removeAssignment = (a: ScheduleAssignment, emp: Employee) => {
+    const snapshot = { employee_id: a.employee_id, shift_id: a.shift_id, date: a.date, station_id: a.station_id ?? null };
+    const what = `${emp.name} · ${a.shift_name}${a.station_name ? ` ${a.station_name}` : ''} · ${format(new Date(a.date + 'T00:00:00'), 'EEE M/d')}`;
+    deleteAssignment.mutate(a.id, {
+      onSuccess: () => {
+        setActionsModal(null);
+        toast((t) => (
+          <span className="flex items-center gap-3 text-sm">
+            <span>Removed {what}</span>
+            <button
+              className="font-semibold hover:underline shrink-0"
+              style={{ color: UI_COLORS.primary }}
+              onClick={() => {
+                toast.dismiss(t.id);
+                createAssignment({ ...snapshot, force: true })
+                  .then(() => {
+                    qc.invalidateQueries({ queryKey: ['schedule'] });
+                    qc.invalidateQueries({ queryKey: ['warnings'] });
+                    toast.success('Assignment restored');
+                  })
+                  .catch((err: Error) => toast.error(`Could not restore: ${err.message}`));
+              }}
+            >
+              Undo
+            </button>
+          </span>
+        ), { duration: 8000 });
+      },
+      onError: (err) => toast.error(err.message),
+    });
+  };
+
+  // ── PDF exports ──
+  const runExport = async (kind: 'posted' | 'personal') => {
+    setExportMenuOpen(false);
+    setExporting(true);
     try {
-      const pdf = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'letter' });
-      const pageWidth = pdf.internal.pageSize.width;
-      const pageHeight = pdf.internal.pageSize.height;
-
-      // Group employees by shift+role — each combination gets its own page
-      const SHIFT_ORDER: Record<string, number> = { am: 0, pm: 1, night: 2, floater: 3 };
-      const PDF_ROLE_ORDER: Record<string, number> = { admin: 0, cls: 1, mlt: 2 };
-      const PDF_ROLE_LABEL: Record<string, string> = { admin: 'Admin', cls: 'CLS', mlt: 'MLT' };
-      const shiftGroups: { key: string; label: string; emps: typeof employees }[] = [];
-
-      // Build shift → role → employees mapping
-      const shiftRoleMap = new Map<string, typeof employees>();
-      for (const emp of employees) {
-        const key = `${emp.default_shift}-${emp.role}`;
-        if (!shiftRoleMap.has(key)) shiftRoleMap.set(key, []);
-        shiftRoleMap.get(key)!.push(emp);
-      }
-
-      // Sort and create pages
-      const sortedKeys = [...shiftRoleMap.keys()].sort((a, b) => {
-        const [aShift, aRole] = a.split('-');
-        const [bShift, bRole] = b.split('-');
-        const shiftDiff = (SHIFT_ORDER[aShift] ?? 9) - (SHIFT_ORDER[bShift] ?? 9);
-        if (shiftDiff !== 0) return shiftDiff;
-        return (PDF_ROLE_ORDER[aRole] ?? 9) - (PDF_ROLE_ORDER[bRole] ?? 9);
-      });
-
-      for (const key of sortedKeys) {
-        const emps = shiftRoleMap.get(key)!;
-        const [shift, role] = key.split('-');
-        const shiftLabel = shift === 'am' ? 'AM' : shift === 'pm' ? 'PM' : shift.charAt(0).toUpperCase() + shift.slice(1);
-        const roleLabel = PDF_ROLE_LABEL[role] ?? role.toUpperCase();
-
-        // Sort within group: custom drag order → alphabetical
-        emps.sort((a, b) => {
-          const groupKey = `${a.default_shift}-${a.role}`;
-          const order = customOrder[groupKey];
-          if (order) {
-            const ai = order.indexOf(a.id);
-            const bi = order.indexOf(b.id);
-            if (ai >= 0 && bi >= 0) return ai - bi;
-            if (ai >= 0) return -1;
-            if (bi >= 0) return 1;
-          }
-          return a.name.localeCompare(b.name);
-        });
-
-        shiftGroups.push({ key, label: `${shiftLabel} — ${roleLabel}`, emps });
-      }
-
-      // Also add combined pages per shift (all roles on one page)
-      const shiftOnlyMap = new Map<string, typeof employees>();
-      for (const emp of employees) {
-        const key = emp.default_shift;
-        if (!shiftOnlyMap.has(key)) shiftOnlyMap.set(key, []);
-        shiftOnlyMap.get(key)!.push(emp);
-      }
-      for (const [shift, emps] of [...shiftOnlyMap.entries()].sort((a, b) => (SHIFT_ORDER[a[0]] ?? 9) - (SHIFT_ORDER[b[0]] ?? 9))) {
-        const shiftLabel = shift === 'am' ? 'AM' : shift === 'pm' ? 'PM' : shift.charAt(0).toUpperCase() + shift.slice(1);
-        emps.sort((a, b) => {
-          const roleDiff = (PDF_ROLE_ORDER[a.role] ?? 9) - (PDF_ROLE_ORDER[b.role] ?? 9);
-          if (roleDiff !== 0) return roleDiff;
-          const groupKey = `${a.default_shift}-${a.role}`;
-          const order = customOrder[groupKey];
-          if (order) {
-            const ai = order.indexOf(a.id);
-            const bi = order.indexOf(b.id);
-            if (ai >= 0 && bi >= 0) return ai - bi;
-            if (ai >= 0) return -1;
-            if (bi >= 0) return 1;
-          }
-          return a.name.localeCompare(b.name);
-        });
-        shiftGroups.push({ key: `combined-${shift}`, label: `${shiftLabel} — All Staff`, emps });
-      }
-
-      // ── Legend renderer ──
-      // Row 1: Stations   Row 2: Cross-Shift Badges   Row 3: Status Indicators
-      const legendHelper = (lx: number, ly: number, bgRgb: [number,number,number], textRgb: [number,number,number], abbr: string, label: string) => {
-        const [r,g,b] = bgRgb;
-        pdf.setFillColor(r, g, b);
-        pdf.roundedRect(lx, ly - 8, 18, 10, 2, 2, 'F');
-        pdf.setTextColor(textRgb[0], textRgb[1], textRgb[2]);
-        pdf.setFont('helvetica', 'bold');
-        pdf.text(abbr, lx + 9, ly - 1, { align: 'center' });
-        pdf.setTextColor(60, 60, 60);
-        pdf.setFont('helvetica', 'normal');
-        pdf.text(label, lx + 22, ly);
-        return lx + pdf.getTextWidth(label) + 30;
-      };
-
-      const drawLegend = () => {
-        pdf.setFontSize(7.5);
-
-        // Row 1 — Stations
-        const y1 = 44;
-        let x = 30;
-        pdf.setTextColor(120, 120, 120);
-        pdf.setFont('helvetica', 'bold');
-        pdf.text('STATIONS', x, y1);
-        x += pdf.getTextWidth('STATIONS') + 8;
-        for (const s of stationsData) {
-          const st = getStationDisplay(s.name);
-          x = legendHelper(x, y1, st.rgb, [255,255,255], st.abbr, s.name);
+      let allAssignments: ScheduleAssignment[] = assignments;
+      let allTimeOff: TimeOffEntry[] = timeOff;
+      const spill = kind === 'posted' ? postedSheetSpillMonth(currentDate) : null;
+      if (spill) {
+        // The posted sheet runs to the end of the last week, into next month.
+        try {
+          const [nextAssignments, nextTimeOff] = await Promise.all([
+            qc.fetchQuery({ queryKey: ['schedule', spill], queryFn: () => fetchSchedule(spill) }),
+            fetchTimeOff({ month: spill }),
+          ]);
+          allAssignments = [...assignments, ...nextAssignments];
+          allTimeOff = [...timeOff, ...nextTimeOff];
+        } catch {
+          // Next month unavailable — those days print blank.
         }
-
-        // Row 2 — Cross-shift badges
-        const y2 = y1 + 13;
-        x = 30;
-        pdf.setTextColor(120, 120, 120);
-        pdf.setFont('helvetica', 'bold');
-        pdf.text('SHIFTS', x, y2);
-        x += pdf.getTextWidth('SHIFTS') + 8;
-        x = legendHelper(x, y2, SHIFT_ICONS.AM.rgb, [120,80,0], 'AM', 'Day');
-        x = legendHelper(x, y2, SHIFT_ICONS.PM.rgb, [255,255,255], 'PM', 'Evening');
-        x = legendHelper(x, y2, SHIFT_ICONS.Night.rgb, [255,255,255], 'NS', 'Night');
-
-        // Row 3 — Status indicators
-        const y3 = y2 + 13;
-        x = 30;
-        pdf.setTextColor(120, 120, 120);
-        pdf.setFont('helvetica', 'bold');
-        pdf.text('STATUS', x, y3);
-        x += pdf.getTextWidth('STATUS') + 8;
-        x = legendHelper(x, y3, [254,202,202], [185,28,28], 'P', 'PTO');
-        x = legendHelper(x, y3, [254,178,178], [153,27,27], '½', 'Half Day');
-        x = legendHelper(x, y3, [230,230,230], [160,160,160], '—', 'Off');
-        // Asterisk
-        pdf.setTextColor(80, 80, 80);
-        pdf.setFont('helvetica', 'bold');
-        pdf.text('*', x + 2, y3);
-        pdf.setFont('helvetica', 'normal');
-        pdf.text('= covers 2nd half', x + 9, y3);
+      }
+      const input = {
+        month: currentDate,
+        employees: employees.filter(e => e.is_active !== 0),
+        shifts,
+        assignments: allAssignments,
+        timeOff: allTimeOff,
+        getStationDisplay,
       };
-
-      // Footer renderer
-      const drawFooter = (pageNum: number, totalPages: number) => {
-        pdf.setFontSize(8);
-        pdf.setTextColor(150, 150, 150);
-        pdf.setFont('helvetica', 'normal');
-        pdf.text(
-          `Generated ${format(new Date(), 'MM/dd/yyyy h:mm a')}`,
-          pageWidth - 30, pageHeight - 14, { align: 'right' }
-        );
-        pdf.text(`Page ${pageNum} of ${totalPages}`, 30, pageHeight - 14);
-      };
-
-      // Use single-letter day abbreviations so columns don't clip
-      const DAY_LETTERS = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
-      const head = ['Employee', ...days.map(d => DAY_LETTERS[getDay(d)] + '\n' + format(d, 'd'))];
-      const totalPages = shiftGroups.length;
-
-      // Generate one page per shift group
-      shiftGroups.forEach((group, pageIndex) => {
-        if (pageIndex > 0) pdf.addPage();
-
-        // Title
-        pdf.setFontSize(22);
-        pdf.setTextColor(20, 20, 20);
-        pdf.setFont('helvetica', 'bold');
-        pdf.text(`${format(currentDate, 'MMMM yyyy')} — ${group.label}`, 30, 30);
-
-        drawLegend();
-
-        // Build table data for this shift group + cross-shift guests
-        const cellData: Map<string, { shiftName: string; stationName: string | null; isCrossShift: boolean; isCoveringPTO?: boolean }> = new Map();
-        const body: string[][] = [];
-        const guestRowIndices = new Set<number>();
-
-        const roleHeaderRows = new Set<number>(); // unused now but kept for didParseCell/didDrawCell compat
-        group.emps.forEach((emp) => {
-          const ri = body.length;
-          const cells = [emp.name];
-          for (let ci = 0; ci < days.length; ci++) {
-            const dateStr = format(days[ci], 'yyyy-MM-dd');
-            const assignment = assignmentIndex.get(`${emp.id}-${dateStr}`);
-            const offType = timeOffIndex.get(emp.id)?.get(dateStr);
-
-            if (offType === 'full') {
-              cells.push('PTO');
-            } else if (offType === 'custom' && assignment) {
-              const stationDisplay = assignment.station_name ? getStationDisplay(assignment.station_name) : null;
-              cells.push(stationDisplay ? `${stationDisplay.abbr}/2` : '½');
-            } else if (offType === 'custom') {
-              cells.push('½');
-            } else if (assignment) {
-              const isCrossShift = emp.default_shift !== 'floater' && assignment.shift_name.toLowerCase() !== emp.default_shift;
-              const icon = SHIFT_ICONS[assignment.shift_name];
-              const stationDisplay = assignment.station_name ? getStationDisplay(assignment.station_name) : null;
-
-              // Check if covering partial PTO — role-aware: only same-role matches
-              const homeStationName = emp.role === 'admin' ? 'Admin'
-                : emp.stations?.[0]?.name ?? null;
-              const isAtHomeStation = homeStationName === assignment.station_name;
-              const hasSameRolePTOCoworker = assignment.station_id != null && assignments.some(other => {
-                if (other.id === assignment.id || other.date !== dateStr || other.station_id !== assignment.station_id) return false;
-                if (timeOffIndex.get(other.employee_id)?.get(dateStr) !== 'custom') return false;
-                const otherEmp = employees.find(e => e.id === other.employee_id);
-                if (!otherEmp) return false;
-                // MLT covers MLT, CLS/admin covers CLS
-                if (otherEmp.role === 'mlt') return emp.role === 'mlt';
-                return emp.role === 'cls' || emp.role === 'admin';
-              });
-              const isCoveringPTO = hasSameRolePTOCoworker && !isAtHomeStation;
-
-              if (isCrossShift && icon) {
-                cells.push(icon.label);
-              } else if (stationDisplay && isCoveringPTO) {
-                cells.push(`${stationDisplay.abbr}*`);
-              } else {
-                cells.push(stationDisplay ? stationDisplay.abbr : (icon ? icon.label : assignment.shift_name.charAt(0)));
-              }
-              cellData.set(`${ri}-${ci}`, {
-                shiftName: assignment.shift_name,
-                stationName: assignment.station_name ?? null,
-                isCrossShift,
-                isCoveringPTO,
-              });
-            } else {
-              cells.push('—');
-            }
-          }
-          body.push(cells);
-        });
-
-        // Add cross-shift guests (e.g., John PM appearing on AM page)
-        const guests = crossShiftByGroup.get(group.key) ?? [];
-        for (const { emp: guestEmp, assignments: guestAssignments } of guests) {
-          const ri = body.length;
-          guestRowIndices.add(ri);
-          const guestIndex = new Map<string, ScheduleAssignment>();
-          for (const a of guestAssignments) guestIndex.set(a.date, a);
-
-          const cells = [`${guestEmp.name} (${guestEmp.default_shift.toUpperCase()})`];
-          for (let ci = 0; ci < days.length; ci++) {
-            const dateStr = format(days[ci], 'yyyy-MM-dd');
-            const ga = guestIndex.get(dateStr);
-            if (ga) {
-              const stationDisplay = ga.station_name ? getStationDisplay(ga.station_name) : null;
-              cells.push(stationDisplay ? stationDisplay.abbr : (SHIFT_ICONS[ga.shift_name]?.label ?? ga.shift_name.charAt(0)));
-              cellData.set(`${ri}-${ci}`, {
-                shiftName: ga.shift_name,
-                stationName: ga.station_name ?? null,
-                isCrossShift: false,
-              });
-            } else {
-              cells.push('—');
-            }
-          }
-          body.push(cells);
-        }
-
-        // Calculate sizing to fill page width evenly
-        const margin = 16;
-        const usableWidth = pageWidth - margin * 2;
-        const empColWidth = 85;
-        const dayColWidth = (usableWidth - empColWidth) / days.length;
-
-        // Scale font based on available column width and employee count
-        const fontSize = group.emps.length <= 8 ? 9 : group.emps.length <= 14 ? 8 : 7;
-        const cellHeight = group.emps.length <= 8 ? 28 : group.emps.length <= 14 ? 22 : 18;
-
-        // Build column styles — explicitly set width for every column
-        const colStyles: Record<number, { halign?: string; cellWidth?: number; fontSize?: number; fontStyle?: string; overflow?: string }> = {
-          0: { halign: 'left', cellWidth: empColWidth, fontSize: fontSize + 1, fontStyle: 'bold', overflow: 'ellipsize' },
-        };
-        for (let i = 0; i < days.length; i++) {
-          colStyles[i + 1] = { cellWidth: dayColWidth, overflow: 'visible' };
-        }
-
-        autoTable(pdf, {
-          startY: 80,
-          margin: { left: margin, right: margin },
-          head: [head],
-          body,
-          theme: 'grid',
-          tableWidth: usableWidth,
-          styles: {
-            fontSize,
-            cellPadding: 1,
-            halign: 'center',
-            valign: 'middle',
-            lineWidth: 0.4,
-            lineColor: [190, 190, 190],
-            minCellHeight: cellHeight,
-            overflow: 'visible',
-          },
-          headStyles: {
-            fillColor: [235, 240, 248],
-            textColor: [40, 40, 40],
-            fontStyle: 'bold',
-            fontSize: fontSize,
-            minCellHeight: 26,
-            cellPadding: { top: 2, bottom: 2, left: 1, right: 1 },
-            lineWidth: 0.5,
-            lineColor: [160, 160, 160],
-          },
-          columnStyles: colStyles as any,
-          didParseCell: (data) => {
-            // Weekend header columns
-            if (data.section === 'head' && data.column.index > 0) {
-              const day = days[data.column.index - 1];
-              if (day && (getDay(day) === 0 || getDay(day) === 6)) {
-                data.cell.styles.fillColor = [255, 237, 213];
-                data.cell.styles.textColor = [180, 50, 0];
-                data.cell.styles.fontStyle = 'bold';
-              }
-            }
-            if (data.section !== 'body') return;
-
-            // Role header rows — colored banner spanning full width
-            if (roleHeaderRows.has(data.row.index)) {
-              const roleText = String((data.row.raw as any)?.[0] ?? '');
-              if (roleText.includes('ADMIN')) {
-                data.cell.styles.fillColor = [251, 191, 36]; // amber-400
-                data.cell.styles.textColor = [255, 255, 255];
-              } else if (roleText.includes('CLS')) {
-                data.cell.styles.fillColor = [59, 130, 246]; // blue-500
-                data.cell.styles.textColor = [255, 255, 255];
-              } else if (roleText.includes('MLT')) {
-                data.cell.styles.fillColor = [147, 51, 234]; // purple-600
-                data.cell.styles.textColor = [255, 255, 255];
-              } else {
-                data.cell.styles.fillColor = [150, 150, 150];
-                data.cell.styles.textColor = [255, 255, 255];
-              }
-              data.cell.styles.fontStyle = 'bold';
-              data.cell.styles.fontSize = fontSize + 1;
-              data.cell.styles.minCellHeight = 14;
-              if (data.column.index > 0) {
-                data.cell.text = [''];
-              }
-              return;
-            }
-
-            const isOddRow = data.row.index % 2 === 1;
-            const dayIdx = data.column.index - 1;
-
-            // Alternate row colors for readability
-            if (data.column.index === 0) {
-              data.cell.styles.fillColor = isOddRow ? [245, 247, 250] : [255, 255, 255];
-              return;
-            }
-
-            const day = days[dayIdx];
-            if (!day) return;
-            const isWknd = getDay(day) === 0 || getDay(day) === 6;
-            const text = data.cell.text.join('');
-
-            // Alternate row tint + weekend tint
-            if (isWknd) {
-              data.cell.styles.fillColor = isOddRow ? [250, 242, 234] : [253, 248, 243];
-            } else {
-              data.cell.styles.fillColor = isOddRow ? [245, 247, 250] : [255, 255, 255];
-            }
-
-            // Off days just show faded dash — no badge needed
-            if (text === '—') {
-              data.cell.styles.textColor = [200, 200, 200];
-            } else {
-              // Store original text for didDrawCell badge rendering
-              const origKey = `orig-${data.row.index}-${data.column.index}`;
-              cellData.set(origKey, { shiftName: text, stationName: null, isCrossShift: false } as any);
-              // Make text invisible by matching it to the cell fill color.
-              // We can't use text=[] because autoTable re-reads from body array.
-              // Instead set fontSize to 0.1 so it's effectively invisible.
-              data.cell.styles.fontSize = 0.1;
-            }
-          },
-          didDrawCell: (data) => {
-            if (data.section !== 'body') return;
-            if (data.column.index === 0) return;
-            if (roleHeaderRows.has(data.row.index)) return;
-
-            // Retrieve original cell text (stored in didParseCell before blanking)
-            const origKey = `orig-${data.row.index}-${data.column.index}`;
-            const origData = cellData.get(origKey);
-            const text = origData ? (origData as any).shiftName : (data.cell.text.join('') || '');
-            if (!text || text === '—') return;
-
-            const dayIdx = data.column.index - 1;
-            const ri = data.row.index;
-            const cellX = data.cell.x;
-            const cellY = data.cell.y;
-            const cellW = data.cell.width;
-            const cellH = data.cell.height;
-
-            const cd = cellData.get(`${ri}-${dayIdx}`);
-            const badgeW = Math.min(cellW - 4, 20);
-            const badgeH = Math.min(cellH - 6, 14);
-            const badgeX = cellX + (cellW - badgeW) / 2;
-            const badgeY = cellY + (cellH - badgeH) / 2;
-
-            let bgColor: [number, number, number] | null = null;
-            let textColor: [number, number, number] = [255, 255, 255];
-            let label = text;
-
-            if (text === 'PTO') {
-              bgColor = [254, 202, 202];
-              textColor = [185, 28, 28];
-            } else if (text === '½' || text.endsWith('/2')) {
-              bgColor = [254, 178, 178];
-              textColor = [153, 27, 27];
-            } else {
-              if (cd) {
-                if (cd.isCrossShift) {
-                  const icon = SHIFT_ICONS[cd.shiftName];
-                  if (icon) bgColor = [...icon.rgb] as [number, number, number];
-                } else if (cd.stationName) {
-                  bgColor = [...getStationDisplay(cd.stationName).rgb] as [number, number, number];
-                } else {
-                  const icon = SHIFT_ICONS[cd.shiftName];
-                  if (icon) bgColor = [...icon.rgb] as [number, number, number];
-                }
-              }
-            }
-
-            if (!bgColor) return;
-
-            // Draw rounded badge
-            const [r, g, b] = bgColor;
-            pdf.setFillColor(r, g, b);
-            pdf.roundedRect(badgeX, badgeY, badgeW, badgeH, 2, 2, 'F');
-
-            // Draw label text centered on badge
-            pdf.setTextColor(textColor[0], textColor[1], textColor[2]);
-            pdf.setFont('helvetica', 'bold');
-            pdf.setFontSize(fontSize - 1);
-            pdf.text(label, badgeX + badgeW / 2, badgeY + badgeH / 2 + (fontSize - 1) * 0.35, { align: 'center' });
-          },
-        });
-
-        drawFooter(pageIndex + 1, totalPages);
-      });
-
-      pdf.save(`schedule-${month}.pdf`);
-      toast.success('PDF exported');
+      if (kind === 'posted') {
+        exportPostedSchedulePdf(input);
+        toast.success('Posted schedule exported');
+      } else {
+        const n = exportPersonalSchedulesPdf(input);
+        toast.success(`Exported ${n} personal schedule${n === 1 ? '' : 's'}`);
+      }
     } catch (err) {
       console.error('PDF export error:', err);
       toast.error('Failed to export PDF');
+    } finally {
+      setExporting(false);
     }
   };
 
-
   const todayStr = format(new Date(), 'yyyy-MM-dd');
 
-  // Pre-compute warnings grouped by shift for inline display
+  // Pre-compute warnings grouped by shift for display above the grid
   type ShiftIssue = { severity: 'critical' | 'warn' | 'info' | 'suggestion'; date: string; msg: string; station: string };
   const warningsByShift = (() => {
-    const result: Record<string, { stationIssues: Map<string, ShiftIssue[]>; noCoverageDates: string[] }> = {
+    const result: Record<ShiftKey, { stationIssues: Map<string, ShiftIssue[]>; noCoverageDates: string[] }> = {
       am: { stationIssues: new Map(), noCoverageDates: [] },
       pm: { stationIssues: new Map(), noCoverageDates: [] },
       night: { stationIssues: new Map(), noCoverageDates: [] },
@@ -711,7 +399,7 @@ export default function MonthGrid() {
       // "No coverage" warnings
       const noCovrMatch = w.match(/No coverage for (\w+) shift on (\d{4}-\d{2}-\d{2})/);
       if (noCovrMatch) {
-        const shift = noCovrMatch[1].toLowerCase();
+        const shift = noCovrMatch[1].toLowerCase() as ShiftKey;
         const dateStr = format(new Date(noCovrMatch[2] + 'T00:00:00'), 'EEE M/d');
         if (result[shift]) result[shift].noCoverageDates.push(dateStr);
         continue;
@@ -725,13 +413,13 @@ export default function MonthGrid() {
       if (!matchedStation) continue;
 
       const shiftMatch = w.match(/\((\w+)\)\s*$/) || w.match(/\b(AM|PM|Night)\b\s+shift/i);
-      const shift = shiftMatch ? shiftMatch[1].toLowerCase() : '';
+      const shift = (shiftMatch ? shiftMatch[1].toLowerCase() : '') as ShiftKey;
       if (!result[shift]) continue;
 
       const clean = w.replace(/^(CRITICAL|SCHEDULE ERROR|PIVOTAL|SUGGESTION|INFO): /, '');
       const dateMatch = clean.match(/(\d{4}-\d{2}-\d{2})/);
       const dateStr = dateMatch ? format(new Date(dateMatch[1] + 'T00:00:00'), 'EEE M/d') : '';
-      let msg = clean
+      const msg = clean
         .replace(matchedStation, '')
         .replace(/\s*\(\w+\)\s*$/, '')
         .replace(/on\s+\d{4}-\d{2}-\d{2}/, '')
@@ -739,146 +427,263 @@ export default function MonthGrid() {
         .trim()
         .replace(/^[—\-–\s]+/, '');
 
-      const severity: ShiftIssue['severity'] =
-        (w.startsWith('CRITICAL:') || w.startsWith('SCHEDULE ERROR:')) ? 'critical'
-        : w.startsWith('INFO:') ? 'info'
-        : w.startsWith('SUGGESTION:') ? 'suggestion'
-        : 'warn';
-
       const map = result[shift].stationIssues;
       if (!map.has(matchedStation)) map.set(matchedStation, []);
-      map.get(matchedStation)!.push({ severity, date: dateStr, msg, station: matchedStation });
+      map.get(matchedStation)!.push({ severity: severityOf(w), date: dateStr, msg, station: matchedStation });
     }
     return result;
   })();
 
-  // Render inline warning panel for a shift section
-  const renderShiftWarnings = (shiftKey: string) => {
+  // Issues panel for one shift — criticals first, minimum 12px text
+  const renderShiftWarnings = (shiftKey: ShiftKey) => {
     const data = warningsByShift[shiftKey];
-    if (!data) return null;
-    const totalStation = [...data.stationIssues.values()].reduce((s, arr) => s + arr.length, 0);
-    const totalIssues = totalStation + data.noCoverageDates.length;
-    if (totalIssues === 0) return null;
+    const all = [...data.stationIssues.values()].flat();
+    const critCount = data.noCoverageDates.length + all.filter(i => i.severity === 'critical').length;
+    const warnCount = all.filter(i => i.severity === 'warn').length;
+    const noteCount = all.filter(i => i.severity === 'info' || i.severity === 'suggestion').length;
+    if (critCount + warnCount + noteCount === 0) return null;
 
-    const hasCritical = data.noCoverageDates.length > 0 ||
-      [...data.stationIssues.values()].some(arr => arr.some(i => i.severity === 'critical'));
-    const borderColor = hasCritical ? 'border-red-200' : 'border-amber-200';
-    const bgColor = hasCritical ? 'bg-red-50' : 'bg-amber-50';
-    const headerColor = hasCritical ? 'text-red-800' : 'text-amber-800';
-    const badgeBg = hasCritical ? 'bg-red-500' : 'bg-amber-500';
+    const tone = critCount > 0 ? UI_COLORS.critical : warnCount > 0 ? UI_COLORS.warning : { bg: '#f3f4f6', fg: '#374151' };
+    const stationCards = [...data.stationIssues.entries()].sort(([, a], [, b]) => {
+      const ca = a.filter(i => i.severity === 'critical').length;
+      const cb = b.filter(i => i.severity === 'critical').length;
+      if (ca !== cb) return cb - ca;
+      const wa = a.filter(i => i.severity === 'warn').length;
+      const wb = b.filter(i => i.severity === 'warn').length;
+      if (wa !== wb) return wb - wa;
+      return b.length - a.length;
+    });
+
+    const counts = [
+      critCount > 0 ? `${critCount} critical` : null,
+      warnCount > 0 ? `${warnCount} warning${warnCount !== 1 ? 's' : ''}` : null,
+      noteCount > 0 ? `${noteCount} note${noteCount !== 1 ? 's' : ''}` : null,
+    ].filter(Boolean).join(' · ');
 
     return (
-      <tr>
-        <td colSpan={days.length + 1} className="p-0">
-          <div className={`mx-2 my-1.5 border ${borderColor} rounded-lg overflow-hidden`}>
-            <div className={`flex items-center justify-between px-3 py-1.5 ${bgColor} border-b ${borderColor}`}>
-              <span className={`text-xs font-bold ${headerColor} flex items-center gap-1.5`}>
-                <span className={`w-4 h-4 rounded-full ${badgeBg} text-white text-[9px] font-bold flex items-center justify-center`}>!</span>
-                {totalIssues} issue{totalIssues !== 1 ? 's' : ''}
-              </span>
-              <button onClick={() => setShowWarnings(false)} className="text-gray-400 hover:text-gray-600 text-[10px]">hide</button>
+      <div key={shiftKey} className="mb-3 border rounded-lg overflow-hidden bg-white" style={{ borderColor: tone.fg + '55' }}>
+        <div className="flex items-center justify-between px-3 py-2 border-b" style={{ backgroundColor: tone.bg, color: tone.fg, borderColor: tone.fg + '33' }}>
+          <span className="text-sm font-bold flex items-center gap-2">
+            <span className="w-5 h-5 rounded-full text-xs font-bold flex items-center justify-center bg-white" style={{ color: tone.fg }} aria-hidden>!</span>
+            {SHIFT_NAME[shiftKey]} shift — {counts}
+          </span>
+          <button onClick={() => setShowWarnings(false)} className="text-xs font-medium underline-offset-2 hover:underline">Hide issues</button>
+        </div>
+
+        {/* No coverage dates (critical) */}
+        {data.noCoverageDates.length > 0 && (
+          <div className="px-3 py-2 border-b border-gray-100">
+            <div className="text-xs font-bold mb-1" style={{ color: UI_COLORS.critical.fg }}>! No staff assigned:</div>
+            <div className="flex flex-wrap gap-1">
+              {data.noCoverageDates.map(d => (
+                <span key={d} className="text-xs px-1.5 py-0.5 rounded font-semibold" style={{ backgroundColor: UI_COLORS.critical.bg, color: UI_COLORS.critical.fg }}>{d}</span>
+              ))}
             </div>
-
-            {/* No coverage dates */}
-            {data.noCoverageDates.length > 0 && (
-              <div className="px-3 py-2 border-b border-red-100">
-                <div className="text-[11px] text-red-600 font-medium mb-1">No staff assigned:</div>
-                <div className="flex flex-wrap gap-1">
-                  {data.noCoverageDates.map(d => (
-                    <span key={d} className="bg-red-100 text-red-700 text-[10px] px-1.5 py-0.5 rounded font-medium">{d}</span>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {/* Station cards */}
-            {data.stationIssues.size > 0 && (
-              <div className="p-2 grid grid-cols-2 lg:grid-cols-4 gap-2">
-                {[...data.stationIssues.entries()].map(([stationName, issues]) => {
-                  const stationInfo = getStationDisplay(stationName);
-                  const criticalIssues = issues.filter(i => i.severity === 'critical');
-                  const warnIssues = issues.filter(i => i.severity === 'warn');
-                  const infoIssues = issues.filter(i => i.severity === 'info');
-                  const hasCrit = criticalIssues.length > 0;
-
-                  // Group info issues by message pattern (aggregate dates)
-                  const infoByMsg = new Map<string, string[]>();
-                  for (const issue of infoIssues) {
-                    const key = issue.msg;
-                    if (!infoByMsg.has(key)) infoByMsg.set(key, []);
-                    if (issue.date) infoByMsg.get(key)!.push(issue.date);
-                  }
-
-                  return (
-                    <div key={stationName} className="border rounded overflow-hidden">
-                      <div className="px-2 py-1 flex items-center justify-between" style={{ backgroundColor: stationInfo.color }}>
-                        <span className="text-white text-[10px] font-bold">
-                          {stationInfo.abbr} {stationName}
-                          {hasCrit && ' !'}
-                        </span>
-                        <span className="text-white/70 text-[9px]">{issues.length}</span>
-                      </div>
-                      <div className="px-2 py-1 max-h-[120px] overflow-y-auto space-y-0.5">
-                        {/* Critical issues — show each one */}
-                        {criticalIssues.map((issue, i) => (
-                          <div key={`c${i}`} className="flex items-start gap-1 text-[10px]">
-                            <span className="shrink-0 mt-px font-bold text-red-500">!</span>
-                            <span className="text-gray-700">{issue.date ? `${issue.date}: ` : ''}{issue.msg}</span>
-                          </div>
-                        ))}
-                        {/* Warn issues — show each one */}
-                        {warnIssues.map((issue, i) => (
-                          <div key={`w${i}`} className="flex items-start gap-1 text-[10px]">
-                            <span className="shrink-0 mt-px font-bold text-amber-400">{'\u25CF'}</span>
-                            <span className="text-gray-500">{issue.date ? `${issue.date}: ` : ''}{issue.msg}</span>
-                          </div>
-                        ))}
-                        {/* Info issues — aggregate by message, show date chips */}
-                        {[...infoByMsg.entries()].map(([msg, dates]) => (
-                          <div key={msg} className="text-[10px] text-gray-400 mt-0.5">
-                            <div className="flex items-center gap-1">
-                              <span className="shrink-0 text-blue-300">{'\u25CF'}</span>
-                              <span>{msg}</span>
-                              <span className="text-gray-300">({dates.length}d)</span>
-                            </div>
-                            <div className="flex flex-wrap gap-0.5 ml-3 mt-0.5">
-                              {dates.slice(0, 6).map(d => (
-                                <span key={d} className="bg-blue-50 text-blue-400 text-[9px] px-1 py-px rounded">{d}</span>
-                              ))}
-                              {dates.length > 6 && <span className="text-[9px] text-gray-300">+{dates.length - 6} more</span>}
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
           </div>
-        </td>
-      </tr>
+        )}
+
+        {/* Station cards — stations with criticals first */}
+        {stationCards.length > 0 && (
+          <div className="p-2 grid grid-cols-2 xl:grid-cols-4 gap-2">
+            {stationCards.map(([stationName, issues]) => {
+              const sd = getStationDisplay(stationName);
+              const criticalIssues = issues.filter(i => i.severity === 'critical');
+              const warnIssues = issues.filter(i => i.severity === 'warn');
+              const noteIssues = issues.filter(i => i.severity === 'info' || i.severity === 'suggestion');
+
+              // Group notes by message pattern (aggregate dates)
+              const notesByMsg = new Map<string, string[]>();
+              for (const issue of noteIssues) {
+                if (!notesByMsg.has(issue.msg)) notesByMsg.set(issue.msg, []);
+                if (issue.date) notesByMsg.get(issue.msg)!.push(issue.date);
+              }
+
+              return (
+                <div key={stationName} className="border border-gray-200 rounded overflow-hidden">
+                  <div className="px-2 py-1 flex items-center justify-between gap-2" style={{ backgroundColor: sd.bg, color: sd.fg }}>
+                    <span className="text-xs font-bold truncate">{sd.code} · {stationName}</span>
+                    <span className="text-xs font-semibold shrink-0">
+                      {criticalIssues.length > 0 && <span style={{ color: UI_COLORS.critical.fg }}>{criticalIssues.length} critical</span>}
+                      {criticalIssues.length === 0 && issues.length}
+                    </span>
+                  </div>
+                  <div className="px-2 py-1 max-h-[160px] overflow-y-auto space-y-0.5">
+                    {criticalIssues.map((issue, i) => (
+                      <div key={`c${i}`} className="flex items-start gap-1 text-xs" style={{ color: UI_COLORS.critical.fg }}>
+                        <span className="shrink-0 font-bold">!</span>
+                        <span className="font-medium">{issue.date ? `${issue.date}: ` : ''}{issue.msg}</span>
+                      </div>
+                    ))}
+                    {warnIssues.map((issue, i) => (
+                      <div key={`w${i}`} className="flex items-start gap-1 text-xs" style={{ color: UI_COLORS.warning.fg }}>
+                        <span className="shrink-0 font-bold">~</span>
+                        <span>{issue.date ? `${issue.date}: ` : ''}{issue.msg}</span>
+                      </div>
+                    ))}
+                    {[...notesByMsg.entries()].map(([msg, dates]) => (
+                      <div key={msg} className="text-xs text-gray-600 mt-0.5">
+                        <div className="flex items-start gap-1">
+                          <span className="shrink-0">·</span>
+                          <span>{msg} <span className="text-gray-500">({dates.length}d)</span></span>
+                        </div>
+                        <div className="flex flex-wrap gap-0.5 ml-3 mt-0.5">
+                          {dates.slice(0, 6).map(d => (
+                            <span key={d} className="bg-gray-100 text-gray-700 text-xs px-1 rounded">{d}</span>
+                          ))}
+                          {dates.length > 6 && <span className="text-xs text-gray-500">+{dates.length - 6} more</span>}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
     );
   };
 
+  /** Code chip + tooltip for one employee/day. Returns null content for empty days. */
+  const renderCellContent = (emp: Employee, dateStr: string, isWknd: boolean): { content: React.ReactNode; title: string } => {
+    const assignment = assignmentIndex.get(`${emp.id}-${dateStr}`);
+    const offType = timeOffIndex.get(emp.id)?.get(dateStr);
+
+    if (offType === 'full') {
+      return { content: <Chip swatch={PALETTE.pto} label="PTO" />, title: `${emp.name} — PTO (full day)` };
+    }
+    if (offType === 'custom' && assignment) {
+      const station = assignment.station_name ? getStationDisplay(assignment.station_name) : null;
+      return {
+        content: <Chip swatch={PALETTE.pto} label={`${station ? station.code : ''}½`} />,
+        title: `${emp.name} — partial PTO + ${assignment.shift_name}${assignment.station_name ? ` @ ${assignment.station_name}` : ''} (click to change, swap or remove)`,
+      };
+    }
+    if (offType === 'custom') {
+      return { content: <Chip swatch={PALETTE.pto} label="½" />, title: `${emp.name} — partial PTO` };
+    }
+    if (assignment) {
+      const isCrossShift = emp.default_shift !== 'floater' && assignment.shift_name.toLowerCase() !== emp.default_shift;
+      const shiftChip = SHIFT_CHIP[assignment.shift_name];
+      const station = assignment.station_name ? getStationDisplay(assignment.station_name) : null;
+      const actionHint = ' (click to change station, swap or remove)';
+      const where = `${assignment.shift_name}${assignment.station_name ? ` @ ${assignment.station_name}` : ''}`;
+
+      // Moved to cover a same-role coworker's partial PTO? (MLT covers MLT, CLS/admin covers CLS)
+      const homeStationName = emp.role === 'admin' ? 'Admin' : emp.stations?.[0]?.name ?? null;
+      const isAtHomeStation = homeStationName === assignment.station_name;
+      const hasSameRolePTOCoworker = assignment.station_id != null && assignments.some(other => {
+        if (other.id === assignment.id || other.date !== dateStr || other.station_id !== assignment.station_id) return false;
+        if (timeOffIndex.get(other.employee_id)?.get(dateStr) !== 'custom') return false;
+        const otherEmp = employees.find(e => e.id === other.employee_id);
+        if (!otherEmp) return false;
+        if (otherEmp.role === 'mlt') return emp.role === 'mlt';
+        return emp.role === 'cls' || emp.role === 'admin';
+      });
+      const isCovering = hasSameRolePTOCoworker && !isAtHomeStation;
+
+      if (isCrossShift && shiftChip) {
+        return {
+          content: <Chip swatch={shiftChip.swatch} label={shiftChip.code} />,
+          title: `${emp.name} — working ${where} (normally ${emp.default_shift.toUpperCase()})${actionHint}`,
+        };
+      }
+      if (station && isCovering && homeStationName) {
+        return {
+          content: <Chip swatch={{ bg: station.bg, fg: station.fg }} label={`${station.code}*`} />,
+          title: `${emp.name} — ${where}, covers 2nd half (home: ${homeStationName})${actionHint}`,
+        };
+      }
+      if (station) {
+        return { content: <Chip swatch={{ bg: station.bg, fg: station.fg }} label={station.code} />, title: `${emp.name} — ${where}${actionHint}` };
+      }
+      if (shiftChip) {
+        return { content: <Chip swatch={shiftChip.swatch} label={shiftChip.code} />, title: `${emp.name} — ${where} (no station)${actionHint}` };
+      }
+      return { content: <span className="text-[12px] font-semibold">{assignment.shift_name.charAt(0)}</span>, title: `${emp.name} — ${where}${actionHint}` };
+    }
+    // Not scheduled: weekday off for full/part-time staff once the month is scheduled
+    if (monthIsScheduled && !isWknd && emp.employment_type !== 'per-diem') {
+      return { content: <Chip swatch={PALETTE.off} label="OFF" />, title: `${emp.name} — day off. Click to assign.` };
+    }
+    return { content: null, title: `Assign ${emp.name} on ${format(new Date(dateStr + 'T00:00:00'), 'EEE M/d')}` };
+  };
+
+  const dayColClass = (day: Date) => {
+    const dow = getDay(day);
+    const isWknd = dow === 0 || dow === 6;
+    return `${isWknd ? 'bg-[#eef0f3]' : ''} ${dow === 6 ? 'border-l-2 border-l-[#b8bec8]' : ''} ${dow === 0 ? 'border-r-2 border-r-[#b8bec8]' : ''}`;
+  };
+
+  const ROLE_LABEL: Record<string, string> = { admin: 'Supervisors', cls: 'CLS', mlt: 'MLT' };
+  const groupLabelOf = (shift: string) => shift === 'am' ? 'AM' : shift === 'pm' ? 'PM' : shift.charAt(0).toUpperCase() + shift.slice(1);
+
+  const issuesForHeader = (dStr: string) =>
+    (coverageByDate.get(dStr) ?? []).filter(i => visibleShiftNames.has(i.shift));
+
+  const legendItems: { key: string; swatch: Swatch; code: string; label: string }[] = [
+    { key: 'pm', swatch: PALETTE.pm, code: 'PM', label: 'PM shift' },
+    { key: 'n', swatch: PALETTE.night, code: 'N', label: 'Night' },
+    { key: 'pto', swatch: PALETTE.pto, code: 'PTO', label: 'PTO' },
+    { key: 'half', swatch: PALETTE.pto, code: '½', label: 'Partial day' },
+    { key: 'off', swatch: PALETTE.off, code: 'OFF', label: 'Day off' },
+  ];
+
   return (
     <div>
-      <div className="flex items-center justify-between mb-4">
-        <h2 className="text-2xl font-bold text-gray-900">Schedule</h2>
-        <div className="flex items-center gap-3">
-          <button
-            onClick={handleExportPDF}
-            className="px-3 py-1.5 bg-indigo-600 text-white rounded text-sm hover:bg-indigo-700"
-          >
-            Export PDF
-          </button>
+      <div className="flex items-center justify-between mb-3 gap-3 flex-wrap">
+        <div className="flex items-center gap-4">
+          <h2 className="text-2xl font-bold text-gray-900">Schedule</h2>
+          {/* Shift filter */}
+          <div className="inline-flex rounded-lg border border-gray-300 bg-white p-0.5" role="group" aria-label="Shift filter">
+            {SHIFT_FILTERS.map(f => (
+              <button
+                key={f.value}
+                onClick={() => setShiftFilter(f.value)}
+                aria-pressed={shiftFilter === f.value}
+                className={`px-3 py-1 rounded-md text-sm font-semibold transition-colors ${
+                  shiftFilter === f.value ? 'text-white' : 'text-gray-700 hover:bg-gray-100'
+                }`}
+                style={shiftFilter === f.value ? { backgroundColor: UI_COLORS.primary } : undefined}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          <div className="relative">
+            <button
+              onClick={() => setExportMenuOpen(o => !o)}
+              disabled={exporting}
+              aria-haspopup="menu"
+              aria-expanded={exportMenuOpen}
+              className="px-3 py-1.5 bg-white border border-gray-300 rounded text-sm font-medium text-gray-800 hover:bg-gray-50 disabled:opacity-50"
+            >
+              {exporting ? 'Exporting…' : 'Export PDF ▾'}
+            </button>
+            {exportMenuOpen && (
+              <>
+                <div className="fixed inset-0 z-30" onClick={() => setExportMenuOpen(false)} />
+                <div role="menu" className="absolute right-0 mt-1 z-40 w-72 bg-white border border-gray-200 rounded-lg shadow-lg overflow-hidden">
+                  <button role="menuitem" onClick={() => runExport('posted')} className="w-full text-left px-3 py-2 hover:bg-gray-50">
+                    <div className="text-sm font-semibold text-gray-900">Posted schedule</div>
+                    <div className="text-xs text-gray-600">One landscape page per role: Supervisors, CLS, MLT</div>
+                  </button>
+                  <button role="menuitem" onClick={() => runExport('personal')} className="w-full text-left px-3 py-2 hover:bg-gray-50 border-t border-gray-100">
+                    <div className="text-sm font-semibold text-gray-900">Export personal schedules</div>
+                    <div className="text-xs text-gray-600">One portrait page per employee, for emailing</div>
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
           <button
             onClick={() => {
               setConfirmDialog({
                 title: 'Auto-Generate Schedule',
                 message: `Generate schedule for ${format(currentDate, 'MMMM yyyy')}? This will remove all existing assignments for this month, including any manual or forced assignments.`,
                 confirmLabel: 'Generate',
-                confirmColor: 'bg-green-600 hover:bg-green-700',
                 onConfirm: () => {
                   setConfirmDialog(null);
                   generateSchedule.mutate({ clear: true }, {
@@ -892,22 +697,25 @@ export default function MonthGrid() {
               });
             }}
             disabled={generateSchedule.isPending}
-            className="px-3 py-1.5 bg-green-600 text-white rounded text-sm hover:bg-green-700 disabled:opacity-50"
+            className="px-3 py-1.5 text-white rounded text-sm font-medium hover:opacity-90 disabled:opacity-50"
+            style={{ backgroundColor: UI_COLORS.primary }}
           >
             {generateSchedule.isPending ? 'Generating...' : 'Auto-Generate'}
           </button>
           <button
             onClick={() => setCurrentDate(subMonths(currentDate, 1))}
-            className="px-3 py-1.5 bg-white border rounded text-sm hover:bg-gray-50"
+            className="px-3 py-1.5 bg-white border border-gray-300 rounded text-sm hover:bg-gray-50"
+            aria-label="Previous month"
           >
             &larr; Prev
           </button>
-          <span className="text-lg font-semibold min-w-[180px] text-center">
+          <span className="text-lg font-semibold min-w-[150px] text-center">
             {format(currentDate, 'MMMM yyyy')}
           </span>
           <button
             onClick={() => setCurrentDate(addMonths(currentDate, 1))}
-            className="px-3 py-1.5 bg-white border rounded text-sm hover:bg-gray-50"
+            className="px-3 py-1.5 bg-white border border-gray-300 rounded text-sm hover:bg-gray-50"
+            aria-label="Next month"
           >
             Next &rarr;
           </button>
@@ -915,45 +723,32 @@ export default function MonthGrid() {
       </div>
 
       {/* Legend */}
-      <div className="flex gap-4 mb-3 text-xs items-center">
-        {Object.entries(SHIFT_ICONS).map(([name, { label, bg, text }]) => (
-          <div key={name} className="flex items-center gap-1.5">
-            <span className={`w-6 h-5 rounded text-[10px] font-bold flex items-center justify-center ${bg} ${text}`}>{label}</span>
-            <span className="text-gray-600">{name}</span>
-          </div>
+      <div className="flex flex-wrap gap-x-4 gap-y-1.5 mb-3 text-[12px] items-center text-gray-700">
+        {stationsData.map(station => {
+          const sd = getStationDisplay(station.name);
+          return (
+            <button
+              key={station.id}
+              className="flex items-center gap-1.5 hover:underline"
+              onClick={() => setEditingStation(station)}
+              title={`Click to customize ${station.name}`}
+            >
+              <Chip swatch={{ bg: sd.bg, fg: sd.fg }} label={sd.code} />
+              <span>{station.name}</span>
+            </button>
+          );
+        })}
+        <span className="text-gray-300" aria-hidden>|</span>
+        {legendItems.map(li => (
+          <span key={li.key} className="flex items-center gap-1.5">
+            <Chip swatch={li.swatch} label={li.code} />
+            <span>{li.label}</span>
+          </span>
         ))}
-        <div className="flex items-center gap-1.5">
-          <span className="w-6 h-5 rounded text-[10px] font-bold flex items-center justify-center bg-red-100 text-red-600">P</span>
-          <span className="text-gray-600">PTO</span>
-        </div>
-        <div className="flex items-center gap-1.5">
-          <span className="w-6 h-5 rounded text-[9px] font-bold flex items-center justify-center bg-red-300 text-red-900">½</span>
-          <span className="text-gray-600">Half Day</span>
-        </div>
-        <div className="flex items-center gap-1.5">
-          <span className="w-6 h-5 rounded text-[10px] flex items-center justify-center bg-gray-100 text-gray-400">&mdash;</span>
-          <span className="text-gray-600">Off</span>
-        </div>
-        <div className="border-l pl-4 flex items-center gap-2">
-          <span className="text-gray-500">Stations:</span>
-          {stationsData.map(station => {
-            const style = getStationDisplay(station.name);
-            return (
-              <div
-                key={station.id}
-                className="flex items-center gap-1 cursor-pointer hover:opacity-80 transition-opacity"
-                onClick={() => setEditingStation(station)}
-                title={`Click to customize ${station.name}`}
-              >
-                <span
-                  className="w-5 h-4 rounded text-[9px] font-bold flex items-center justify-center text-white"
-                  style={{ backgroundColor: style.color }}
-                >{style.abbr}</span>
-                <span className="text-gray-600 text-[10px]">{station.name}</span>
-              </div>
-            );
-          })}
-        </div>
+        <span className="flex items-center gap-1.5"><span className="font-bold">*</span> covers 2nd half</span>
+        <span className="flex items-center gap-1.5">
+          <span className="inline-block w-[26px] h-[22px] rounded border border-[#b8bec8] bg-[#eef0f3]" aria-hidden /> Weekend
+        </span>
       </div>
 
       {/* Station style editor popover */}
@@ -1022,324 +817,193 @@ export default function MonthGrid() {
                 }
               );
             }}
-            onRemove={() => {
-              deleteAssignment.mutate(a.id, {
-                onSuccess: () => {
-                  toast.success('Assignment removed');
-                  setActionsModal(null);
-                },
-                onError: (err) => toast.error(err.message),
-              });
-            }}
+            onRemove={() => removeAssignment(a, emp)}
             onClose={() => setActionsModal(null)}
           />
         );
       })()}
 
-      {/* Warnings are now shown inline within each shift section of the grid */}
+      {/* Issues for the visible shift(s) */}
+      {showWarnings ? (
+        visibleShiftKeys.map(k => renderShiftWarnings(k))
+      ) : (
+        <button onClick={() => setShowWarnings(true)} className="mb-3 text-sm font-medium hover:underline" style={{ color: UI_COLORS.primary }}>
+          Show issues
+        </button>
+      )}
 
       {/* Roster grid */}
-      <div className="bg-white rounded-lg shadow-md border border-gray-200 overflow-x-auto">
-        <table className="text-xs w-full border-collapse">
+      <div className="bg-white rounded-lg shadow-md border border-gray-200 overflow-auto max-h-[calc(100vh-150px)]">
+        <table
+          className="text-xs border-separate border-spacing-0 table-fixed w-full"
+          style={{ minWidth: NAME_COL_W + DAY_COL_W * days.length }}
+        >
+          <colgroup>
+            <col style={{ width: NAME_COL_W }} />
+            {days.map(d => <col key={d.toISOString()} style={{ width: DAY_COL_W }} />)}
+          </colgroup>
+          <thead>
+            <tr>
+              <th
+                scope="col"
+                className="sticky left-0 top-0 z-30 bg-gray-100 border-r-2 border-b-2 border-gray-300 px-3 py-1 text-left text-sm font-bold text-gray-800"
+              >
+                Employee
+              </th>
+              {days.map((day) => {
+                const dStr = format(day, 'yyyy-MM-dd');
+                const dIsWknd = getDay(day) === 0 || getDay(day) === 6;
+                const dIsToday = dStr === todayStr;
+                const dIssues = issuesForHeader(dStr);
+                const dHasCrit = dIssues.some(i => i.severity === 'critical');
+                const dHasWarn = !dHasCrit && dIssues.some(i => i.severity === 'warn');
+                const tone = dHasCrit ? UI_COLORS.critical : dHasWarn ? UI_COLORS.warning : null;
+                const clickShift = shiftFilter !== 'all'
+                  ? SHIFT_NAME[shiftFilter]
+                  : (dIssues.find(i => i.severity === 'critical')?.shift || dIssues[0]?.shift || 'AM');
+                const dTooltip = [
+                  format(day, 'EEEE, MMM d') + (dIsToday ? ' (today)' : ''),
+                  ...dIssues.filter(i => i.severity === 'critical' || i.severity === 'warn')
+                    .map(i => `${i.severity === 'critical' ? '! ' : '~ '}${i.shift}: ${i.message}`),
+                  'Click for coverage details',
+                ].join('\n');
+
+                return (
+                  <th
+                    key={dStr}
+                    scope="col"
+                    title={dTooltip}
+                    onClick={() => setCoverageModal({ date: dStr, shift: clickShift })}
+                    className={`sticky top-0 z-20 px-0 py-1 text-center border-b-2 border-gray-300 cursor-pointer select-none ${dayColClass(day)} ${
+                      tone ? '' : dIsWknd ? '' : 'bg-gray-50'
+                    }`}
+                    style={{
+                      ...(tone ? { backgroundColor: tone.bg, color: tone.fg } : { color: dIsToday ? UI_COLORS.primary : '#374151' }),
+                      ...(dIsToday ? { boxShadow: `inset 0 -3px 0 ${UI_COLORS.primary}` } : {}),
+                    }}
+                  >
+                    <div className="leading-tight">
+                      <div className="text-[12px] font-semibold">{format(day, 'EEEEEE')}</div>
+                      <div className={`text-[13px] ${dIsToday || tone ? 'font-extrabold' : 'font-bold'}`}>{format(day, 'd')}</div>
+                      <div className="text-[12px] font-extrabold h-[14px]" aria-label={dHasCrit ? 'critical issue' : dHasWarn ? 'warning' : undefined}>
+                        {dHasCrit ? '!' : dHasWarn ? '~' : ''}
+                      </div>
+                    </div>
+                  </th>
+                );
+              })}
+            </tr>
+          </thead>
           <tbody>
-            {employees.map((emp, idx) => {
-              const empTimeOff = timeOffIndex.get(emp.id);
-              const prevShift = idx > 0 ? employees[idx - 1].default_shift : null;
-              const prevRole = idx > 0 ? employees[idx - 1].role : null;
+            {visibleEmployees.map((emp, idx) => {
+              const prevShift = idx > 0 ? visibleEmployees[idx - 1].default_shift : null;
+              const prevRole = idx > 0 ? visibleEmployees[idx - 1].role : null;
               const showGroupHeader = emp.default_shift !== prevShift;
               const showRoleBanner = showGroupHeader || emp.role !== prevRole;
-              const groupLabel = emp.default_shift === 'am' ? 'AM' : emp.default_shift === 'pm' ? 'PM' : emp.default_shift.charAt(0).toUpperCase() + emp.default_shift.slice(1);
-              const ROLE_LABEL: Record<string, { label: string; bg: string; text: string }> = {
-                admin: { label: 'Admin', bg: 'bg-amber-50', text: 'text-amber-700' },
-                cls: { label: 'CLS', bg: 'bg-blue-50', text: 'text-blue-700' },
-                mlt: { label: 'MLT', bg: 'bg-purple-50', text: 'text-purple-700' },
-              };
-              const roleInfo = ROLE_LABEL[emp.role] ?? { label: emp.role.toUpperCase(), bg: 'bg-gray-50', text: 'text-gray-600' };
+              const nextShift = idx < visibleEmployees.length - 1 ? visibleEmployees[idx + 1].default_shift : null;
+              const isLastInGroup = nextShift !== emp.default_shift;
               return (
                 <React.Fragment key={emp.id}>
-                {showGroupHeader && (
-                  <>
-                  <tr className="bg-gray-200">
-                    <td colSpan={days.length + 1} className="sticky left-0 px-3 py-1.5 text-xs font-bold text-gray-600 uppercase tracking-wider border-b border-gray-300">
-                      {groupLabel} Shift
-                    </td>
-                  </tr>
-                  {showWarnings && renderShiftWarnings(emp.default_shift)}
-                  {/* Date header row — shown for every shift section */}
-                  <tr>
-                    <td className="sticky left-0 bg-gray-100 z-10 border-r-2 border-b-2 border-gray-300 px-3 py-2 text-sm font-bold text-gray-800 min-w-[150px]">
-                      Employee
+                  {showGroupHeader && shiftFilter === 'all' && (
+                    <tr>
+                      <td colSpan={days.length + 1} className="sticky left-0 bg-gray-200 px-3 py-1.5 text-xs font-bold text-gray-700 uppercase tracking-wider border-b border-gray-300">
+                        {groupLabelOf(emp.default_shift)} Shift
+                      </td>
+                    </tr>
+                  )}
+                  {showRoleBanner && (
+                    <tr>
+                      <td colSpan={days.length + 1} className="sticky left-0 bg-gray-50 px-3 py-1 text-xs font-bold uppercase tracking-wider text-gray-600 border-b border-gray-200">
+                        {ROLE_LABEL[emp.role] ?? emp.role.toUpperCase()}
+                      </td>
+                    </tr>
+                  )}
+                  <tr
+                    className={`group ${dragOverEmpId === emp.id ? 'outline-2 outline-offset-[-2px] outline-blue-500' : ''}`}
+                    draggable
+                    onDragStart={() => handleDragStart(emp.id)}
+                    onDragOver={(e) => handleDragOver(e, emp.id)}
+                    onDrop={() => handleDrop(emp.id)}
+                    onDragEnd={() => { setDragEmpId(null); setDragOverEmpId(null); }}
+                  >
+                    <td className="sticky left-0 z-10 bg-white group-hover:bg-gray-50 px-2 py-0.5 border-r-2 border-b border-gray-200 border-r-gray-300 font-semibold text-gray-900 whitespace-nowrap text-[13px] overflow-hidden">
+                      <div className="flex items-center gap-1.5">
+                        <span className="cursor-grab active:cursor-grabbing text-gray-400 hover:text-gray-600 select-none" title="Drag to reorder">&#x2630;</span>
+                        <button
+                          onClick={(e) => { e.stopPropagation(); setEmployeeDetail(employeeDetail === emp.id ? null : emp.id); }}
+                          className="hover:underline text-left font-semibold truncate"
+                          title={`${emp.name} · ${emp.role.toUpperCase()} · ${emp.employment_type}`}
+                        >
+                          {emp.name}
+                        </button>
+                        {emp.employment_type === 'per-diem' && <span className="text-[12px] font-normal text-gray-500" title="Per diem">pd</span>}
+                      </div>
                     </td>
                     {days.map((day) => {
-                      const dStr = format(day, 'yyyy-MM-dd');
-                      const dNum = getDay(day);
-                      const dIsWknd = dNum === 0 || dNum === 6;
-                      const dIsSat = dNum === 6;
-                      const dIsToday = dStr === todayStr;
-                      const shiftKey = emp.default_shift === 'pm' ? 'PM' : emp.default_shift === 'night' ? 'Night' : 'AM';
-                      const dIssues = (coverageByDate.get(dStr) ?? []).filter(i => i.shift === shiftKey);
-                      const dHasCrit = dIssues.some(i => i.severity === 'critical');
-                      const dHasWarn = dIssues.some(i => i.severity === 'warn') && !dHasCrit;
-
-                      const dTooltip = dIssues.length > 0
-                        ? `${shiftKey} — ${format(day, 'EEE M/d')}:\n${dIssues.map(i => `${i.severity === 'critical' ? '! ' : ''}${i.message}`).join('\n')}`
-                        : '';
-
+                      const dateStr = format(day, 'yyyy-MM-dd');
+                      const dow = getDay(day);
+                      const offType = timeOffIndex.get(emp.id)?.get(dateStr);
+                      const { content, title } = renderCellContent(emp, dateStr, dow === 0 || dow === 6);
                       return (
                         <td
-                          key={dStr}
-                          title={dTooltip}
-                          onClick={() => setCoverageModal({ date: dStr, shift: shiftKey })}
-                          className={`px-1 py-2 text-center font-bold border-b-2 min-w-[38px] cursor-pointer ${
-                            dIsSat ? 'border-l-2 border-l-orange-300' : ''
-                          } ${
-                            dHasCrit ? 'bg-red-200 text-red-900 border-red-500 ring-1 ring-inset ring-red-400' :
-                            dHasWarn ? 'bg-orange-300 text-orange-900 border-orange-600 ring-1 ring-inset ring-orange-500' :
-                            dIsToday ? 'bg-blue-100 text-blue-800 border-gray-300' :
-                            dIsWknd ? 'bg-orange-100 text-orange-800 border-gray-300' :
-                            'bg-gray-100 text-gray-600 border-gray-300'
-                          }`}
+                          key={dateStr}
+                          onClick={() => offType !== 'full' && handleCellClick(emp, dateStr)}
+                          className={`text-center p-0 h-[28px] border-b border-gray-200 transition-colors hover:bg-blue-50 ${offType === 'full' ? 'cursor-default' : 'cursor-pointer'} ${dayColClass(day)}`}
+                          title={title}
                         >
-                          <div className="leading-tight">
-                            <div className={`text-[10px] ${dIsWknd ? 'font-extrabold' : 'font-semibold'}`}>{format(day, 'EEE')}</div>
-                            <div className={`text-sm ${dIsWknd ? 'font-extrabold' : ''}`}>{format(day, 'd')}</div>
-                          </div>
+                          <div className="flex items-center justify-center">{content}</div>
                         </td>
                       );
                     })}
                   </tr>
-                  </>
-                )}
-                {showRoleBanner && (
-                  <tr className={roleInfo.bg}>
-                    <td colSpan={days.length + 1} className={`sticky left-0 px-4 py-1 text-[10px] font-bold uppercase tracking-wider border-b border-gray-200 ${roleInfo.text}`}>
-                      {roleInfo.label}
-                    </td>
-                  </tr>
-                )}
-                <tr
-                  className={`border-b border-gray-200 ${dragOverEmpId === emp.id ? 'ring-2 ring-inset ring-blue-400' : ''} ${
-                    emp.role === 'admin' ? 'bg-amber-50/40 hover:bg-amber-50/70'
-                    : emp.role === 'mlt' ? 'bg-purple-50/40 hover:bg-purple-50/70'
-                    : 'bg-blue-50/30 hover:bg-blue-50/60'
-                  }`}
-                  draggable
-                  onDragStart={() => handleDragStart(emp.id)}
-                  onDragOver={(e) => handleDragOver(e, emp.id)}
-                  onDrop={() => handleDrop(emp.id)}
-                  onDragEnd={() => { setDragEmpId(null); setDragOverEmpId(null); }}
-                >
-                  <td className={`sticky left-0 z-10 px-3 py-2 border-r-2 border-gray-300 font-semibold text-gray-800 whitespace-nowrap text-[13px] ${
-                    emp.role === 'admin' ? 'bg-amber-50'
-                    : emp.role === 'mlt' ? 'bg-purple-50'
-                    : 'bg-blue-50'
-                  }`}>
-                    <div className="flex items-center gap-1.5 relative">
-                      <span className="cursor-grab active:cursor-grabbing text-gray-300 hover:text-gray-500 select-none" title="Drag to reorder">&#x2630;</span>
-                      <button
-                        onClick={(e) => { e.stopPropagation(); setEmployeeDetail(employeeDetail === emp.id ? null : emp.id); }}
-                        className="hover:text-blue-600 hover:underline transition-colors text-left font-semibold"
-                      >
-                        {emp.name}
-                      </button>
-                      <span className={`text-[9px] px-1.5 py-0.5 rounded-sm font-bold uppercase ${
-                        emp.role === 'admin' ? 'bg-orange-100 text-orange-700' :
-                        emp.role === 'mlt' ? 'bg-cyan-100 text-cyan-700' :
-                        'bg-blue-100 text-blue-700'
-                      }`}>
-                        {emp.role}
-                      </span>
-                    </div>
-                  </td>
-                  {days.map((day) => {
-                    const dateStr = format(day, 'yyyy-MM-dd');
-                    const key = `${emp.id}-${dateStr}`;
-                    const assignment = assignmentIndex.get(key);
-                    const offType = empTimeOff?.get(dateStr);
-                    const isOff = !!offType;
-                    const dayNum = getDay(day);
-                    const isWknd = dayNum === 0 || dayNum === 6;
-                    const isSat = dayNum === 6;
-                    const isToday = dateStr === todayStr;
-
-                    let cellContent: React.ReactNode;
-                    let cellBg = '';
-
-                    if (offType === 'full') {
-                      cellContent = <span className="text-xs font-bold text-red-600">P</span>;
-                      cellBg = 'bg-red-50';
-                    } else if (offType === 'custom' && assignment) {
-                      // Partial PTO + assigned: show station/2 (e.g. HM/2)
-                      const station = assignment.station_name ? getStationDisplay(assignment.station_name) : null;
-                      const label = station ? `${station.abbr}/2` : '½';
-                      cellContent = (
-                        <span className="px-1 h-5 rounded text-[9px] font-bold flex items-center justify-center bg-red-300 text-red-900 shadow-sm">
-                          {label}
-                        </span>
-                      );
-                      cellBg = 'bg-red-50';
-                    } else if (offType === 'custom') {
-                      // Partial PTO, no assignment yet
-                      cellContent = <span className="text-[10px] font-bold text-red-500">½</span>;
-                      cellBg = 'bg-red-50';
-                    } else if (assignment) {
-                      const isCrossShift = emp.default_shift !== 'floater' && assignment.shift_name.toLowerCase() !== emp.default_shift;
-                      const icon = SHIFT_ICONS[assignment.shift_name];
-                      const station = assignment.station_name
-                        ? getStationDisplay(assignment.station_name)
-                        : null;
-
-                      // Check if this employee was moved to cover a partial PTO coworker.
-                      // Role-aware: MLT only covers MLT, CLS/admin covers CLS.
-                      const homeStationName = emp.role === 'admin' ? 'Admin'
-                        : emp.stations?.[0]?.name ?? null;
-                      const isAtHomeStation = homeStationName === assignment.station_name;
-                      const hasSameRolePTOCoworker = assignment.station_id != null && assignments.some(other => {
-                        if (other.id === assignment.id || other.date !== dateStr || other.station_id !== assignment.station_id) return false;
-                        if (timeOffIndex.get(other.employee_id)?.get(dateStr) !== 'custom') return false;
-                        const otherEmp = employees.find(e => e.id === other.employee_id);
-                        if (!otherEmp) return false;
-                        if (otherEmp.role === 'mlt') return emp.role === 'mlt';
-                        return emp.role === 'cls' || emp.role === 'admin';
-                      });
-                      const isCoveringPartialPTO = hasSameRolePTOCoworker && !isAtHomeStation;
-
-                      if (isCrossShift && icon) {
-                        // Show shift badge in home row when working a different shift
-                        cellContent = (
-                          <span className={`w-7 h-5 rounded text-[10px] font-bold flex items-center justify-center ${icon.bg} ${icon.text} shadow-sm ring-1 ring-inset ring-white/40`}>
-                            {icon.label}
-                          </span>
-                        );
-                      } else if (station && isCoveringPartialPTO && homeStationName) {
-                        // Split duty — show home station → coverage station (e.g. AD→BB)
-                        const homeDisplay = getStationDisplay(homeStationName);
-                        cellContent = (
-                          <span className="h-5 px-1 rounded text-[8px] font-bold flex items-center justify-center text-white shadow-sm" style={{ backgroundColor: station.color }}>
-                            <span style={{ color: 'rgba(255,255,255,0.7)' }}>{homeDisplay.abbr}</span>
-                            <span style={{ color: 'rgba(255,255,255,0.5)' }}>→</span>
-                            {station.abbr}
-                          </span>
-                        );
-                      } else if (station) {
-                        cellContent = (
-                          <span className="w-7 h-5 rounded text-[10px] font-bold flex items-center justify-center text-white shadow-sm" style={{ backgroundColor: station.color }}>
-                            {station.abbr}
-                          </span>
-                        );
-                      } else if (icon) {
-                        cellContent = (
-                          <span className={`w-7 h-5 rounded text-[10px] font-bold flex items-center justify-center ${icon.bg} ${icon.text} shadow-sm`}>
-                            {icon.label}
-                          </span>
-                        );
-                      } else {
-                        cellContent = <span className="text-[10px] font-semibold">{assignment.shift_name.charAt(0)}</span>;
-                      }
-                    } else {
-                      cellContent = <span className="text-gray-300 text-sm">&mdash;</span>;
-                    }
-
+                  {/* Guest rows: cross-shift employees working in this shift group */}
+                  {isLastInGroup && (crossShiftByGroup.get(emp.default_shift) ?? []).map(({ emp: guestEmp, assignments: guestAssignments }) => {
+                    const guestIndex = new Map<string, ScheduleAssignment>();
+                    for (const a of guestAssignments) guestIndex.set(a.date, a);
                     return (
-                      <td
-                        key={dateStr}
-                        onClick={() => offType !== 'full' && handleCellClick(emp, dateStr)}
-                        className={`text-center py-1.5 px-0.5 cursor-pointer transition-colors hover:bg-blue-50 ${cellBg} ${
-                          isToday ? 'ring-2 ring-inset ring-blue-400 bg-blue-50/30' : ''
-                        } ${isSat ? 'border-l-2 border-l-orange-300' : ''} ${isWknd && !isOff ? 'bg-amber-50/60' : ''}`}
-                        title={
-                          offType === 'full' ? `${emp.name} - PTO (full day)` :
-                          offType === 'custom' ? `${emp.name} - Partial PTO${assignment ? ` + ${assignment.shift_name}${assignment.station_name ? ` @ ${assignment.station_name}` : ''}` : ''}` :
-                          assignment ? `${emp.name} - ${assignment.shift_name}${assignment.station_name ? ` @ ${assignment.station_name}` : ''} (click to remove)` :
-                          `Assign ${emp.name} on ${dateStr}`
-                        }
-                      >
-                        <div className="flex items-center justify-center min-h-[24px]">
-                          {cellContent}
-                        </div>
-                      </td>
-                    );
-                  })}
-                </tr>
-                {/* Guest rows: cross-shift employees working in this shift group */}
-                {(() => {
-                  const nextShift = idx < employees.length - 1 ? employees[idx + 1].default_shift : null;
-                  const isLastInGroup = nextShift !== emp.default_shift;
-                  if (!isLastInGroup) return null;
-                  const guests = crossShiftByGroup.get(emp.default_shift) ?? [];
-                  if (guests.length === 0) return null;
-                  return guests.map(({ emp: guestEmp, assignments: guestAssignments }) => {
-                    const guestAssignmentIndex = new Map<string, ScheduleAssignment>();
-                    for (const a of guestAssignments) guestAssignmentIndex.set(a.date, a);
-                    return (
-                      <tr key={`guest-${guestEmp.id}-${emp.default_shift}`} className="hover:bg-blue-50/40 border-b border-gray-200 bg-blue-50/20">
-                        <td className="sticky left-0 bg-blue-50/40 z-10 px-3 py-2 border-r-2 border-gray-300 font-semibold text-gray-500 whitespace-nowrap text-[13px]">
-                          <div className="flex items-center gap-1.5">
-                            <span className="italic">{guestEmp.name}</span>
-                            <span className={`text-[8px] px-1 py-0.5 rounded-sm font-bold uppercase bg-gray-200 text-gray-500`}>
-                              {guestEmp.default_shift}
-                            </span>
+                      <tr key={`guest-${guestEmp.id}-${emp.default_shift}`}>
+                        <td className="sticky left-0 z-10 bg-gray-50 px-2 py-0.5 border-r-2 border-b border-gray-200 border-r-gray-300 text-gray-600 whitespace-nowrap text-[13px] overflow-hidden">
+                          <div className="flex items-center gap-1.5" title={`${guestEmp.name} normally works ${guestEmp.default_shift.toUpperCase()}`}>
+                            <span className="italic truncate">{guestEmp.name}</span>
+                            <span className="text-[12px] text-gray-500 uppercase">{guestEmp.default_shift}</span>
                           </div>
                         </td>
                         {days.map((day) => {
                           const dateStr = format(day, 'yyyy-MM-dd');
-                          const guestAssignment = guestAssignmentIndex.get(dateStr);
-                          const dayNum = getDay(day);
-                          const isWknd = dayNum === 0 || dayNum === 6;
-                          const isSat = dayNum === 6;
-                          const isToday = dateStr === todayStr;
-
-                          let guestCell: React.ReactNode;
-                          if (guestAssignment) {
-                            const station = guestAssignment.station_name
-                              ? getStationDisplay(guestAssignment.station_name)
-                              : null;
-                            if (station) {
-                              guestCell = (
-                                <span className="w-7 h-5 rounded text-[10px] font-bold flex items-center justify-center text-white shadow-sm" style={{ backgroundColor: station.color }}>
-                                  {station.abbr}
-                                </span>
-                              );
-                            } else {
-                              const icon = SHIFT_ICONS[guestAssignment.shift_name];
-                              guestCell = icon ? (
-                                <span className={`w-7 h-5 rounded text-[10px] font-bold flex items-center justify-center ${icon.bg} ${icon.text} shadow-sm`}>
-                                  {icon.label}
-                                </span>
-                              ) : null;
-                            }
-                          } else {
-                            guestCell = <span className="text-gray-200 text-sm">&mdash;</span>;
+                          const ga = guestIndex.get(dateStr);
+                          let guestCell: React.ReactNode = null;
+                          if (ga) {
+                            const station = ga.station_name ? getStationDisplay(ga.station_name) : null;
+                            const sc = SHIFT_CHIP[ga.shift_name];
+                            guestCell = station
+                              ? <Chip swatch={{ bg: station.bg, fg: station.fg }} label={station.code} />
+                              : sc ? <Chip swatch={sc.swatch} label={sc.code} /> : null;
                           }
-
                           return (
                             <td
                               key={dateStr}
-                              className={`text-center py-1.5 px-0.5 ${
-                                isToday ? 'ring-2 ring-inset ring-blue-400 bg-blue-50/30' : ''
-                              } ${isSat ? 'border-l-2 border-l-orange-300' : ''} ${isWknd ? 'bg-amber-50/60' : ''}`}
-                              title={guestAssignment
-                                ? `${guestEmp.name} (normally ${guestEmp.default_shift.toUpperCase()}) - ${guestAssignment.shift_name}${guestAssignment.station_name ? ` @ ${guestAssignment.station_name}` : ''}`
-                                : ''
-                              }
+                              onClick={() => ga && setActionsModal({ assignment: ga, employee: guestEmp })}
+                              className={`text-center p-0 h-[28px] border-b border-gray-200 ${ga ? 'cursor-pointer hover:bg-blue-50' : ''} ${dayColClass(day)}`}
+                              title={ga
+                                ? `${guestEmp.name} (normally ${guestEmp.default_shift.toUpperCase()}) — ${ga.shift_name}${ga.station_name ? ` @ ${ga.station_name}` : ''} (click to change station, swap or remove)`
+                                : ''}
                             >
-                              <div className="flex items-center justify-center min-h-[24px]">
-                                {guestCell}
-                              </div>
+                              <div className="flex items-center justify-center">{guestCell}</div>
                             </td>
                           );
                         })}
                       </tr>
                     );
-                  });
-                })()}
+                  })}
                 </React.Fragment>
               );
             })}
-            {employees.length === 0 && (
+            {visibleEmployees.length === 0 && (
               <tr>
-                <td colSpan={days.length + 1} className="px-4 py-8 text-center text-gray-400">
-                  No employees yet. Add some on the Employees page first.
+                <td colSpan={days.length + 1} className="px-4 py-8 text-center text-gray-500">
+                  {employees.length === 0
+                    ? 'No employees yet. Add some on the Employees page first.'
+                    : `No one has ${SHIFT_FILTERS.find(f => f.value === shiftFilter)?.label} as their default shift.`}
                 </td>
               </tr>
             )}
@@ -1350,8 +1014,14 @@ export default function MonthGrid() {
       {/* Employee Hours & Station Summary */}
       {assignments.length > 0 && (
         <div className="mt-4 bg-white rounded-lg shadow-md border border-gray-200 overflow-x-auto">
-          <div className="px-4 py-3 border-b border-gray-200 bg-gradient-to-r from-gray-50 to-gray-100">
-            <h3 className="text-sm font-bold text-gray-700">Hours & Station Summary — {format(currentDate, 'MMMM yyyy')}</h3>
+          <div className="px-4 py-3 border-b border-gray-200 bg-gray-50 flex items-baseline justify-between gap-3 flex-wrap">
+            <h3 className="text-sm font-bold text-gray-800">
+              Hours & Station Summary — {format(currentDate, 'MMMM yyyy')}
+              {shiftFilter !== 'all' && <span className="font-medium text-gray-600"> · {SHIFT_NAME[shiftFilter]} staff</span>}
+            </h3>
+            <span className="text-xs text-gray-600">
+              Stations: actual share of bench days / target from weights (Admin excluded). <span className="font-bold" style={{ color: UI_COLORS.critical.fg }}>Red</span> = more than 10 points off.
+            </span>
           </div>
           {(() => {
             // Build Sun-Sat week buckets from the month's days
@@ -1374,20 +1044,11 @@ export default function MonthGrid() {
               weeks.push({ label: `${format(currentWeekStart, 'M/d')}–${format(lastDay, 'M/d')}`, dates: currentDates });
             }
 
-            // Build station breakdown per employee
-            const empStationCounts = new Map<number, Map<string, number>>();
-            for (const a of assignments) {
-              const sName = a.station_name || 'Unassigned';
-              if (!empStationCounts.has(a.employee_id)) empStationCounts.set(a.employee_id, new Map());
-              const counts = empStationCounts.get(a.employee_id)!;
-              counts.set(sName, (counts.get(sName) ?? 0) + 1);
-            }
-
             // Shift group separators
             let lastShift = '';
 
             return (
-              <table className="text-xs w-full">
+              <table className="text-[12px] w-full">
                 <thead>
                   <tr className="bg-gray-100 border-b-2 border-gray-300">
                     <th className="text-left px-4 py-2.5 font-bold text-gray-700 sticky left-0 bg-gray-100 z-10">Employee</th>
@@ -1396,13 +1057,13 @@ export default function MonthGrid() {
                       <th key={i} className="text-center px-2 py-2.5 font-bold text-gray-700 whitespace-nowrap">{wk.label}</th>
                     ))}
                     <th className="text-center px-3 py-2.5 font-bold text-gray-700">Total</th>
-                    <th className="text-center px-3 py-2.5 font-bold text-red-600">PTO</th>
+                    <th className="text-center px-3 py-2.5 font-bold text-gray-700">PTO</th>
                     <th className="text-center px-3 py-2.5 font-bold text-gray-700">Wknd</th>
-                    <th className="text-left px-3 py-2.5 font-bold text-gray-700">Stations</th>
+                    <th className="text-left px-3 py-2.5 font-bold text-gray-700">Stations <span className="font-normal text-gray-600">(actual / target)</span></th>
                   </tr>
                 </thead>
                 <tbody>
-                  {employees.map((emp, empIdx) => {
+                  {visibleEmployees.map((emp, empIdx) => {
                     const empAssignments = assignments.filter(a => a.employee_id === emp.id);
                     const empDates = new Set(empAssignments.map(a => a.date));
                     const totalDays = empDates.size;
@@ -1413,38 +1074,51 @@ export default function MonthGrid() {
                     }).length;
                     const totalHours = totalDays * 8;
                     const empTimeOffDays = days.filter(d => timeOffIndex.get(emp.id)?.has(format(d, 'yyyy-MM-dd'))).length;
-                    const stationCounts = empStationCounts.get(emp.id) ?? new Map<string, number>();
-                    const sortedStations = [...stationCounts.entries()].sort(([, a], [, b]) => b - a);
 
-                    // Shift group separator
+                    // Station mix: actual share of bench days vs target from weights (Admin excluded)
+                    const benchCounts = new Map<string, number>();
+                    let benchDays = 0;
+                    let deskDays = 0;
+                    let noStation = 0;
+                    for (const a of empAssignments) {
+                      if (!a.station_name) { noStation++; continue; }
+                      if (getStationDisplay(a.station_name).isAdmin) { deskDays++; continue; }
+                      benchDays++;
+                      benchCounts.set(a.station_name, (benchCounts.get(a.station_name) ?? 0) + 1);
+                    }
+                    const prefs = (emp.stations ?? []).filter(s => !isAdminStation(s));
+                    const { shares } = benchShares(prefs.map(s => ({ stationId: s.id, name: s.name, abbr: s.abbr, weight: s.weight ?? 50 })));
+                    const hasTarget = prefs.length > 0;
+                    const stationRows = [
+                      ...prefs.map(s => ({ name: s.name, target: shares.get(s.id) ?? 0 })),
+                      ...[...benchCounts.keys()].filter(n => !prefs.some(p => p.name === n)).map(n => ({ name: n, target: 0 })),
+                    ]
+                      .map(r => ({ ...r, actual: benchDays > 0 ? (benchCounts.get(r.name) ?? 0) / benchDays : 0, count: benchCounts.get(r.name) ?? 0 }))
+                      .sort((a, b) => b.target - a.target || b.actual - a.actual);
+
                     const showSep = emp.default_shift !== lastShift;
                     lastShift = emp.default_shift;
-                    const groupLabel = emp.default_shift === 'am' ? 'AM' : emp.default_shift === 'pm' ? 'PM' : emp.default_shift.charAt(0).toUpperCase() + emp.default_shift.slice(1);
                     const isEven = empIdx % 2 === 0;
 
                     return (
                       <React.Fragment key={emp.id}>
                         {showSep && (
                           <tr className="bg-gray-200">
-                            <td colSpan={weeks.length + 6} className="px-4 py-1.5 text-[10px] font-bold text-gray-500 uppercase tracking-wider border-y border-gray-300">
-                              {groupLabel} Shift
+                            <td colSpan={weeks.length + 6} className="px-4 py-1.5 text-xs font-bold text-gray-600 uppercase tracking-wider border-y border-gray-300">
+                              {groupLabelOf(emp.default_shift)} Shift
                             </td>
                           </tr>
                         )}
                         <tr className={`border-b border-gray-100 hover:bg-blue-50/40 transition-colors ${isEven ? 'bg-white' : 'bg-gray-50/60'}`}>
-                          <td className={`sticky left-0 z-10 px-4 py-2 font-semibold text-gray-800 ${isEven ? 'bg-white' : 'bg-gray-50/60'}`}>
-                            <div className="flex items-center gap-1.5">
+                          <td className={`sticky left-0 z-10 px-4 py-2 font-semibold text-gray-800 ${isEven ? 'bg-white' : 'bg-gray-50'}`}>
+                            <div className="flex items-center gap-1.5 whitespace-nowrap">
                               <span>{emp.name}</span>
-                              <span className={`text-[9px] px-1.5 py-0.5 rounded-full font-medium ${
-                                emp.role === 'cls' ? 'bg-emerald-100 text-emerald-700' :
-                                emp.role === 'mlt' ? 'bg-violet-100 text-violet-700' :
-                                'bg-sky-100 text-sky-700'
-                              }`}>{emp.role.toUpperCase()}</span>
-                              {emp.employment_type === 'per-diem' && <span className="text-[9px] px-1.5 py-0.5 rounded-full font-medium bg-orange-100 text-orange-600">Per-Diem</span>}
-                              {emp.employment_type === 'part-time' && <span className="text-[9px] px-1.5 py-0.5 rounded-full font-medium bg-pink-100 text-pink-600">Part-Time</span>}
+                              <span className="text-xs px-1.5 py-0.5 rounded font-medium bg-gray-100 text-gray-700">{emp.role === 'admin' ? 'SUP' : emp.role.toUpperCase()}</span>
+                              {emp.employment_type === 'per-diem' && <span className="text-xs text-gray-600">per diem</span>}
+                              {emp.employment_type === 'part-time' && <span className="text-xs text-gray-600">part-time</span>}
                             </div>
                           </td>
-                          <td className="text-center px-3 py-2 text-gray-400 font-medium">{target}h</td>
+                          <td className="text-center px-3 py-2 text-gray-600 font-medium">{target}h</td>
                           {weeks.map((wk, i) => {
                             const wkDays = [...wk.dates].filter(d => empDates.has(d)).length;
                             const wkHours = wkDays * 8;
@@ -1452,11 +1126,11 @@ export default function MonthGrid() {
                             const under = wkHours < target && wk.dates.size >= 5;
                             return (
                               <td key={i} className="text-center px-2 py-2">
-                                <span className={`font-semibold ${
-                                  over ? 'text-red-600 bg-red-50 px-1.5 py-0.5 rounded' :
-                                  under ? 'text-amber-600' :
-                                  'text-gray-700'
-                                }`}>
+                                <span
+                                  className={`font-semibold ${over || under ? 'px-1.5 py-0.5 rounded' : 'text-gray-700'}`}
+                                  style={over ? { backgroundColor: UI_COLORS.critical.bg, color: UI_COLORS.critical.fg } : under ? { backgroundColor: UI_COLORS.warning.bg, color: UI_COLORS.warning.fg } : undefined}
+                                  title={over ? 'Over target' : under ? 'Under target' : undefined}
+                                >
                                   {wkHours}h
                                 </span>
                               </td>
@@ -1466,22 +1140,49 @@ export default function MonthGrid() {
                             <span className="font-bold text-gray-800 bg-gray-100 px-2 py-0.5 rounded">{totalHours}h</span>
                           </td>
                           <td className="text-center px-3 py-2">
-                            <span className={`font-medium ${empTimeOffDays > 0 ? 'text-red-600' : 'text-gray-400'}`}>{empTimeOffDays}</span>
+                            <span className={empTimeOffDays > 0 ? 'font-bold text-gray-900' : 'text-gray-500'}>{empTimeOffDays}</span>
                           </td>
                           <td className="text-center px-3 py-2">
-                            <span className={`font-medium ${wkndDays > 0 ? 'text-orange-600' : 'text-gray-400'}`}>{wkndDays}</span>
+                            <span className={wkndDays > 0 ? 'font-semibold text-gray-900' : 'text-gray-500'}>{wkndDays}</span>
                           </td>
-                          <td className="px-3 py-2">
+                          <td className="px-3 py-2 min-w-[300px]">
                             <div className="flex flex-wrap gap-1">
-                              {sortedStations.map(([sName, count]) => {
-                                const sd = getStationDisplay(sName);
+                              {stationRows.map(r => {
+                                const sd = getStationDisplay(r.name);
+                                const actualPct = Math.round(r.actual * 100);
+                                const targetPct = Math.round(r.target * 100);
+                                const off = hasTarget && benchDays > 0 && Math.abs(actualPct - targetPct) > 10;
                                 return (
-                                  <span key={sName} className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium text-white" style={{ backgroundColor: sd.color }} title={`${sName}: ${count} day${count !== 1 ? 's' : ''}`}>
-                                    {sd.abbr}
-                                    <span className="text-white/80">{count}</span>
+                                  <span
+                                    key={r.name}
+                                    className={`inline-flex items-center px-1.5 py-0.5 rounded text-[12px] tabular-nums whitespace-nowrap ${off ? 'font-bold ring-1 ring-inset' : 'font-medium'}`}
+                                    style={off
+                                      ? { backgroundColor: UI_COLORS.critical.bg, color: UI_COLORS.critical.fg, ['--tw-ring-color' as string]: UI_COLORS.critical.fg }
+                                      : { backgroundColor: sd.bg, color: sd.fg }}
+                                    title={`${r.name}: ${r.count} of ${benchDays} bench day${benchDays !== 1 ? 's' : ''} (${actualPct}%)${hasTarget ? `; target ${targetPct}% from weights` : '; no station weights set'}${off ? ' — more than 10 points off' : ''}`}
+                                  >
+                                    {sd.code} {actualPct}%{hasTarget ? ` / ${targetPct}%` : ''}
                                   </span>
                                 );
                               })}
+                              {deskDays > 0 && (() => {
+                                const sd = stationsData.find(s => isAdminStation(s));
+                                const st = sd ? getStationDisplay(sd.name) : null;
+                                return (
+                                  <span
+                                    className="inline-flex items-center px-1.5 py-0.5 rounded text-[12px] font-medium"
+                                    style={{ backgroundColor: st?.bg ?? PALETTE.admin.bg, color: st?.fg ?? PALETTE.admin.fg }}
+                                    title="Admin desk days — not part of the station mix"
+                                  >
+                                    {st?.code ?? 'AD'} {deskDays}d desk
+                                  </span>
+                                );
+                              })()}
+                              {noStation > 0 && (
+                                <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[12px] text-gray-600 border border-gray-300" title="Shifts with no station">
+                                  {noStation}d no station
+                                </span>
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -1522,7 +1223,8 @@ export default function MonthGrid() {
               </button>
               <button
                 onClick={confirmDialog.onConfirm}
-                className={`px-4 py-2 text-sm font-medium text-white rounded-lg ${confirmDialog.confirmColor ?? 'bg-blue-600 hover:bg-blue-700'}`}
+                className={`px-4 py-2 text-sm font-medium text-white rounded-lg hover:opacity-90 ${confirmDialog.confirmColor ?? ''}`}
+                style={confirmDialog.confirmColor ? undefined : { backgroundColor: UI_COLORS.primary }}
               >
                 {confirmDialog.confirmLabel}
               </button>
@@ -1535,8 +1237,12 @@ export default function MonthGrid() {
       {coverageModal && (() => {
         const { date, shift } = coverageModal;
         const dayDate = new Date(date + 'T00:00:00');
-        const issues = (coverageByDate.get(date) ?? []).filter(i => i.shift === shift);
+        const issues = (coverageByDate.get(date) ?? [])
+          .filter(i => i.shift === shift)
+          .sort((a, b) => (a.severity === 'critical' ? 0 : 1) - (b.severity === 'critical' ? 0 : 1));
         const allDayIssues = coverageByDate.get(date) ?? [];
+        const hasCrit = issues.some(i => i.severity === 'critical');
+        const headerTone = hasCrit ? UI_COLORS.critical : issues.length > 0 ? UI_COLORS.warning : { bg: '#e7f5ec', fg: '#18502a' };
 
         // Find who's working this shift on this date
         const shiftAssignments = assignments.filter(a => a.date === date && a.shift_name === shift);
@@ -1547,19 +1253,16 @@ export default function MonthGrid() {
           <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50" onClick={() => { setCoverageModal(null); setEmployeeDetail(null); }}>
             <div className="bg-white rounded-xl shadow-2xl w-full max-w-lg mx-4" onClick={e => e.stopPropagation()}>
               {/* Header with day navigation */}
-              <div className={`px-5 py-3 rounded-t-xl flex items-center justify-between ${
-                issues.some(i => i.severity === 'critical') ? 'bg-red-500'
-                : issues.length > 0 ? 'bg-amber-500'
-                : 'bg-emerald-500'
-              }`}>
+              <div className="px-5 py-3 rounded-t-xl flex items-center justify-between border-b" style={{ backgroundColor: headerTone.bg, color: headerTone.fg }}>
                 <button
                   onClick={(e) => { e.stopPropagation(); navigateCoverageDay('prev'); }}
-                  className="text-white/60 hover:text-white text-lg font-bold px-1"
+                  className="opacity-70 hover:opacity-100 text-lg font-bold px-1"
                   title="Previous day (Left arrow)"
+                  aria-label="Previous day"
                 >&#8249;</button>
                 <div className="text-center flex-1">
-                  <h3 className="text-white font-bold text-base">{shift} Shift — {format(dayDate, 'EEE, MMM d')}</h3>
-                  <p className="text-white/80 text-xs">
+                  <h3 className="font-bold text-base">{shift} Shift — {format(dayDate, 'EEE, MMM d')}</h3>
+                  <p className="text-xs">
                     {issues.length > 0
                       ? `${issues.length} issue${issues.length !== 1 ? 's' : ''} on this shift`
                       : `${shiftAssignments.length} staff assigned`
@@ -1568,40 +1271,42 @@ export default function MonthGrid() {
                 </div>
                 <button
                   onClick={(e) => { e.stopPropagation(); navigateCoverageDay('next'); }}
-                  className="text-white/60 hover:text-white text-lg font-bold px-1"
+                  className="opacity-70 hover:opacity-100 text-lg font-bold px-1"
                   title="Next day (Right arrow)"
+                  aria-label="Next day"
                 >&#8250;</button>
-                <button onClick={() => { setCoverageModal(null); setEmployeeDetail(null); }} className="text-white/70 hover:text-white text-xl font-bold ml-2">&times;</button>
+                <button onClick={() => { setCoverageModal(null); setEmployeeDetail(null); }} className="opacity-70 hover:opacity-100 text-xl font-bold ml-2" aria-label="Close">&times;</button>
               </div>
 
               <div className="p-5 space-y-4 max-h-[60vh] overflow-y-auto">
                 {/* Issues */}
                 {issues.length > 0 && (
                   <div>
-                    <h4 className="text-xs font-bold text-gray-500 uppercase tracking-wider mb-2">Issues</h4>
+                    <h4 className="text-xs font-bold text-gray-600 uppercase tracking-wider mb-2">Issues</h4>
                     <div className="space-y-1.5">
-                      {issues.map((issue, i) => (
-                        <div key={i} className={`flex items-start gap-2 px-3 py-2 rounded-lg text-sm ${
-                          issue.severity === 'critical' ? 'bg-red-50 text-red-800'
-                          : issue.severity === 'suggestion' ? 'bg-blue-50 text-blue-800'
-                          : 'bg-amber-50 text-amber-800'
-                        }`}>
-                          <span className="font-bold shrink-0 mt-0.5">{
-                            issue.severity === 'critical' ? '!' : issue.severity === 'suggestion' ? '\u2139' : '~'
-                          }</span>
-                          <div>
-                            <div className="font-medium">{issue.message}</div>
-                            {issue.station && <div className="text-xs opacity-70 mt-0.5">Station: {issue.station}</div>}
+                      {issues.map((issue, i) => {
+                        const tone = issue.severity === 'critical' ? UI_COLORS.critical
+                          : issue.severity === 'warn' ? UI_COLORS.warning
+                          : { bg: '#f3f4f6', fg: '#374151' };
+                        return (
+                          <div key={i} className="flex items-start gap-2 px-3 py-2 rounded-lg text-sm" style={{ backgroundColor: tone.bg, color: tone.fg }}>
+                            <span className="font-bold shrink-0 mt-0.5">{
+                              issue.severity === 'critical' ? '!' : issue.severity === 'warn' ? '~' : '\u2139'
+                            }</span>
+                            <div>
+                              <div className="font-medium">{issue.message}</div>
+                              {issue.station && <div className="text-xs mt-0.5">Station: {issue.station}</div>}
+                            </div>
                           </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 )}
 
                 {/* Who's working — grouped by station */}
                 <div>
-                  <h4 className="text-xs font-bold text-gray-500 uppercase tracking-wider mb-2">
+                  <h4 className="text-xs font-bold text-gray-600 uppercase tracking-wider mb-2">
                     Working {shift} ({shiftAssignments.length})
                   </h4>
                   {shiftAssignments.length > 0 ? (() => {
@@ -1622,15 +1327,15 @@ export default function MonthGrid() {
                       <div className="space-y-2">
                         {sortedStations.map(sName => {
                           const group = stationGroups.get(sName)!;
-                          const stationDisplay = getStationDisplay(sName);
+                          const sd = getStationDisplay(sName);
                           return (
                             <div key={sName}>
                               <div className="flex items-center gap-1.5 mb-1">
-                                <span className="px-2 py-0.5 rounded text-[10px] font-bold text-white" style={{ backgroundColor: stationDisplay.color }}>
-                                  {stationDisplay.abbr}
+                                <span className="px-2 py-0.5 rounded text-xs font-bold" style={{ backgroundColor: sd.bg, color: sd.fg }}>
+                                  {sd.code}
                                 </span>
-                                <span className="text-xs font-semibold text-gray-600">{sName}</span>
-                                <span className="text-[10px] text-gray-400">({group.length})</span>
+                                <span className="text-xs font-semibold text-gray-700">{sName}</span>
+                                <span className="text-xs text-gray-500">({group.length})</span>
                               </div>
                               <div className="space-y-0.5 pl-1">
                                 {(() => {
@@ -1640,9 +1345,6 @@ export default function MonthGrid() {
                                     .map(a => ({ name: a.employee_name, role: employees.find(e => e.id === a.employee_id)?.role }));
                                   return group.map(a => {
                                     const empInfo = employees.find(e => e.id === a.employee_id);
-                                    const roleBg = empInfo?.role === 'admin' ? 'bg-orange-100 text-orange-700'
-                                      : empInfo?.role === 'mlt' ? 'bg-cyan-100 text-cyan-700'
-                                      : 'bg-blue-100 text-blue-700';
                                     const isPartialPTO = timeOffIndex.get(a.employee_id)?.get(date) === 'custom';
                                     // Role-aware: only show "covers" for same-role partial PTO coworker
                                     const empHome = empInfo?.role === 'admin' ? 'Admin'
@@ -1658,16 +1360,16 @@ export default function MonthGrid() {
                                     return (
                                       <div key={a.id} className="flex items-center gap-1.5 px-3 py-1 bg-gray-50 rounded text-sm">
                                         <span className="font-medium text-gray-800">{a.employee_name}</span>
-                                        <span className={`text-[9px] px-1.5 py-0.5 rounded-sm font-bold uppercase ${roleBg}`}>
-                                          {empInfo?.role ?? '?'}
+                                        <span className="text-xs px-1.5 py-0.5 rounded-sm font-bold uppercase bg-gray-200 text-gray-700">
+                                          {empInfo?.role === 'admin' ? 'SUP' : empInfo?.role ?? '?'}
                                         </span>
                                         {isPartialPTO && (
-                                          <span className="text-[9px] px-1.5 py-0.5 rounded-sm font-bold bg-red-100 text-red-700 border border-red-200">
-                                            1/2 DAY
+                                          <span className="text-xs px-1.5 py-0.5 rounded-sm font-bold" style={chipStyle(PALETTE.pto)}>
+                                            ½ DAY
                                           </span>
                                         )}
                                         {isCovering && (
-                                          <span className="text-[9px] px-1.5 py-0.5 rounded-sm font-bold bg-amber-100 text-amber-700 border border-amber-200">
+                                          <span className="text-xs px-1.5 py-0.5 rounded-sm font-bold" style={{ backgroundColor: UI_COLORS.warning.bg, color: UI_COLORS.warning.fg }}>
                                             covers 2nd half for {sameRolePTONames.join(', ')}
                                           </span>
                                         )}
@@ -1682,28 +1384,23 @@ export default function MonthGrid() {
                       </div>
                     );
                   })() : (
-                    <p className="text-sm text-red-500 italic px-3">No one assigned to this shift</p>
+                    <p className="text-sm italic px-3" style={{ color: UI_COLORS.critical.fg }}>No one assigned to this shift</p>
                   )}
                 </div>
 
                 {/* Who's off */}
                 {offEmployees.length > 0 && (
                   <div>
-                    <h4 className="text-xs font-bold text-gray-500 uppercase tracking-wider mb-2">
+                    <h4 className="text-xs font-bold text-gray-600 uppercase tracking-wider mb-2">
                       Off / PTO ({offEmployees.length})
                     </h4>
                     <div className="flex flex-wrap gap-1.5">
-                      {offEmployees.map(emp => {
-                        const offRoleBg = emp.role === 'admin' ? 'bg-orange-100 text-orange-700'
-                          : emp.role === 'mlt' ? 'bg-cyan-100 text-cyan-700'
-                          : 'bg-blue-100 text-blue-700';
-                        return (
-                          <span key={emp.id} className="px-2 py-1 bg-red-50 text-red-600 rounded text-xs font-medium flex items-center gap-1">
-                            {emp.name}
-                            <span className={`text-[8px] px-1 py-0.5 rounded-sm font-bold uppercase ${offRoleBg}`}>{emp.role}</span>
-                          </span>
-                        );
-                      })}
+                      {offEmployees.map(emp => (
+                        <span key={emp.id} className="px-2 py-1 rounded text-xs font-medium flex items-center gap-1" style={chipStyle(PALETTE.pto)}>
+                          {emp.name}
+                          <span className="text-xs font-bold uppercase opacity-80">{emp.role === 'admin' ? 'SUP' : emp.role}</span>
+                        </span>
+                      ))}
                     </div>
                   </div>
                 )}
@@ -1716,7 +1413,8 @@ export default function MonthGrid() {
                     <div key={otherShift} className="pt-2 border-t border-gray-100">
                       <button
                         onClick={() => setCoverageModal({ date, shift: otherShift })}
-                        className="text-xs text-blue-600 hover:text-blue-800 font-medium"
+                        className="text-xs font-medium hover:underline"
+                        style={{ color: UI_COLORS.primary }}
                       >
                         {otherShift} shift has {otherIssues.length} issue{otherIssues.length !== 1 ? 's' : ''} &rarr;
                       </button>
@@ -1739,18 +1437,18 @@ export default function MonthGrid() {
           const s = a.station_name || 'Unassigned';
           stationCounts[s] = (stationCounts[s] || 0) + 1;
         }
-        const sorted = Object.entries(stationCounts).sort(([,a],[,b]) => b - a);
+        const sorted = Object.entries(stationCounts).sort(([, a], [, b]) => b - a);
         return (
           <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50" onClick={() => setEmployeeDetail(null)}>
             <div className="bg-white rounded-xl shadow-2xl w-full max-w-sm mx-4" onClick={e => e.stopPropagation()}>
-              <div className="px-5 py-3 rounded-t-xl bg-blue-500 flex items-center justify-between">
+              <div className="px-5 py-3 rounded-t-xl border-b border-gray-200 bg-gray-50 flex items-center justify-between">
                 <div>
-                  <h3 className="text-white font-bold text-base">{emp.name}</h3>
-                  <p className="text-white/80 text-xs">
+                  <h3 className="text-gray-900 font-bold text-base">{emp.name}</h3>
+                  <p className="text-gray-600 text-xs">
                     {empSchedule.length} day{empSchedule.length !== 1 ? 's' : ''} scheduled in {format(new Date(month + '-01T00:00:00'), 'MMMM yyyy')}
                   </p>
                 </div>
-                <button onClick={() => setEmployeeDetail(null)} className="text-white/70 hover:text-white text-xl font-bold">&times;</button>
+                <button onClick={() => setEmployeeDetail(null)} className="text-gray-500 hover:text-gray-800 text-xl font-bold" aria-label="Close">&times;</button>
               </div>
               <div className="p-5">
                 {sorted.length > 0 ? (
@@ -1761,16 +1459,16 @@ export default function MonthGrid() {
                       return (
                         <div key={station}>
                           <div className="flex items-center gap-2 text-sm">
-                            <span className="text-white text-[10px] font-bold px-2 py-0.5 rounded shrink-0" style={{ backgroundColor: sd.color }}>
-                              {sd.abbr}
+                            <span className="text-xs font-bold px-2 py-0.5 rounded shrink-0" style={{ backgroundColor: sd.bg, color: sd.fg }}>
+                              {sd.code}
                             </span>
                             <span className="text-gray-700 flex-1 font-medium">{station}</span>
                             <span className="font-bold text-gray-900">{count}</span>
-                            <span className="text-gray-400 text-xs w-10 text-right">{pct}%</span>
+                            <span className="text-gray-600 text-xs w-10 text-right">{pct}%</span>
                           </div>
                           <div className="ml-9 mt-0.5">
                             <div className="h-1.5 bg-gray-100 rounded-full overflow-hidden">
-                              <div className="h-full rounded-full" style={{ width: `${pct}%`, backgroundColor: sd.color }} />
+                              <div className="h-full rounded-full" style={{ width: `${pct}%`, backgroundColor: sd.fg }} />
                             </div>
                           </div>
                         </div>
@@ -1778,7 +1476,7 @@ export default function MonthGrid() {
                     })}
                   </div>
                 ) : (
-                  <p className="text-sm text-gray-400 italic">No schedule data for this month</p>
+                  <p className="text-sm text-gray-500 italic">No schedule data for this month</p>
                 )}
               </div>
             </div>
