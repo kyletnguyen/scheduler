@@ -6,6 +6,7 @@ import MonthGrid from './components/calendar/MonthGrid';
 import EmployeeList from './components/employees/EmployeeList';
 import StationList from './components/stations/StationList';
 import HelpPage from './components/help/HelpPage';
+import SendPage from './components/send/SendPage';
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -23,6 +24,7 @@ export default function App() {
             <Route path="/employees" element={<EmployeeList />} />
             <Route path="/stations" element={<StationList />} />
             <Route path="/help" element={<HelpPage />} />
+            <Route path="/send" element={<SendPage />} />
           </Route>
         </Routes>
       </BrowserRouter>

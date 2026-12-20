@@ -72,3 +72,59 @@ export interface TimeOffEntry {
   reason: string | null;
   employee_name: string;
 }
+
+// ─── Post & send (v2.1) ───
+
+export type SendKind = 'full' | 'changes';
+export type MarkerKind = 'attest' | 'flag' | 'holiday';
+
+export interface SchedulePost {
+  id: number;
+  month: string;
+  version: number;
+  posted_at: string;
+  initials: string;
+  notes: string | null;
+}
+
+export interface CreatedPost extends SchedulePost {
+  changedEmployeeIds: number[];
+}
+
+export interface PostStatus {
+  latest: SchedulePost | null;
+  nextVersion: number;
+  changedSinceLatest: number[];
+}
+
+export interface PostRecipient {
+  id: number;
+  name: string;
+  email: string | null;
+  hasEmail: boolean;
+  changed: boolean;
+  shifts: number;
+  lastSent: { at: string; channel: 'eml' | 'print'; kind: SendKind; version: number; path: string | null } | null;
+}
+
+export interface PostPreview {
+  subject: string;
+  html: string;
+  text: string;
+  to: string | null;
+  changes: number;
+}
+
+export interface DraftsResult {
+  outDir: string;
+  written: { employeeId: number; name: string; path: string }[];
+  skippedNoEmail: { employeeId: number; name: string }[];
+  skippedUnchanged: { employeeId: number; name: string }[];
+}
+
+export interface DayMarker {
+  id?: number;
+  date: string;
+  kind: MarkerKind;
+  label: string | null;
+}
