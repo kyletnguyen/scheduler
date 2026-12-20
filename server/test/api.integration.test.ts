@@ -200,13 +200,37 @@ describe('schedule API: generate and warnings', () => {
     assert.ok(w.json.warnings.some((x: string) => x.includes(name) && x.includes(row.date)), `no warning for ${name} on ${row.date}`);
   });
 
-  it('generate without clear keeps manual edits and plans around them', { todo: 'generator never reads existing assignments; collisions are silently skipped' }, async () => {
+  it('generate without clear keeps manual edits and plans around them', async () => {
     await api('POST', '/api/schedule/generate', { month: '2027-02', clear: true });
     const a = one<{ id: number; employee_id: number }>("SELECT id, employee_id FROM schedule_assignments WHERE date = '2027-02-09' LIMIT 1");
     const other = (await api('GET', '/api/stations')).json.find((s: any) => s.abbr === 'AD');
     await api('PATCH', `/api/schedule/${a.id}`, { station_id: other.id }); // a manual edit
     const r = await api('POST', '/api/schedule/generate', { month: '2027-02', clear: false });
     assert.equal(r.json.skipped, 0, `${r.json.skipped} generated rows collided with existing ones and were dropped`);
+  });
+
+  it('generate without clear refills a partly cleared month around a manual edit', async () => {
+    await api('POST', '/api/schedule/generate', { month: '2027-04', clear: true });
+    // A manual edit: move a two-station CLS to their other station on 2027-04-07
+    const angie = empId('Angie');
+    const row = one<{ id: number; station_id: number }>("SELECT id, station_id FROM schedule_assignments WHERE employee_id = ? AND date = '2027-04-07'", angie)
+      ?? one<{ id: number; station_id: number }>("SELECT id, station_id FROM schedule_assignments WHERE employee_id = ? AND date LIKE '2027-04-0%' ORDER BY date LIMIT 1", angie);
+    const target = row.station_id === stnId('CH') ? stnId('HM') : stnId('CH');
+    assert.equal((await api('PATCH', `/api/schedule/${row.id}`, { station_id: target })).status, 200);
+    // Throw away the second half of the month, then regenerate without clearing
+    h.db.prepare("DELETE FROM schedule_assignments WHERE date >= '2027-04-16' AND date LIKE '2027-04%'").run();
+    const kept = one<{ n: number }>("SELECT count(*) n FROM schedule_assignments WHERE date LIKE '2027-04%'").n;
+    const r = await api('POST', '/api/schedule/generate', { month: '2027-04', clear: false });
+    assert.equal(r.status, 200);
+    assert.equal(r.json.kept, kept);
+    assert.equal(r.json.skipped, 0);
+    assert.ok(r.json.inserted > 100, `only ${r.json.inserted} rows refilled`);
+    assert.equal(one<{ station_id: number }>('SELECT station_id FROM schedule_assignments WHERE id = ?', row.id).station_id, target);
+    const am = amShift();
+    for (let d = 1; d <= 30; d++) {
+      const date = `2027-04-${String(d).padStart(2, '0')}`;
+      assert.ok(one('SELECT id FROM schedule_assignments WHERE date = ? AND shift_id = ?', date, am), `no AM coverage on ${date}`);
+    }
   });
 });
 

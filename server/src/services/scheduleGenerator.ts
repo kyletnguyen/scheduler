@@ -722,6 +722,12 @@ export function analyzeSchedule(month: string): { warnings: string[] } {
 export interface GenerateOptions {
   /** PRNG seed for the multi-pass optimizer. Defaults to the month string, so output is reproducible. */
   seed?: string | number;
+  /**
+   * Assignments that already exist (e.g. manual edits when generating without "clear").
+   * They are kept exactly as they are — day, shift and station — and the rest of the
+   * schedule is planned around them. They are included in the returned assignments.
+   */
+  fixedAssignments?: Assignment[];
 }
 
 export function generateSchedule(month: string, options: GenerateOptions = {}): { assignments: Assignment[]; warnings: string[] } {
@@ -962,6 +968,13 @@ export function generateSchedule(month: string, options: GenerateOptions = {}): 
     if (employeeOffDays.get(empId)?.has(dateStr)) return false;
     if (exceedsConsecutive(empId, [dateStr])) return false;
     return true;
+  }
+
+  // ── Pre-existing (fixed) assignments: book them first so every later phase sees them ──
+  for (const fa of options.fixedAssignments ?? []) {
+    if (!empById.has(fa.employee_id) || !inMonth(fa.date) || !shiftById.has(fa.shift_id)) continue;
+    if (assignedDates.get(fa.employee_id)!.has(fa.date)) continue;
+    fixedAssignments.add(assign(fa.employee_id, fa.shift_id, fa.date, fa.station_id ?? null));
   }
 
   // ═══════════════════════════════════════════════════════════════
@@ -2226,7 +2239,7 @@ export function generateSchedule(month: string, options: GenerateOptions = {}): 
 
     for (let passIdx = 0; passIdx < NUM_STATION_PASSES; passIdx++) {
       // Reset all station assignments for this pass
-      for (const a of result) a.station_id = null as any;
+      for (const a of result) if (!isFixed(a)) a.station_id = null as any;
 
       // Within-month placement counts for proportional targeting.
       // Tracks how many times each employee is placed at each station this pass,
@@ -2243,12 +2256,21 @@ export function generateSchedule(month: string, options: GenerateOptions = {}): 
         const shiftName = shifts.find(s => s.id === shiftIdNum)?.name?.toLowerCase() ?? '';
 
         // Build the pool: all employees working this day+shift
-        const pool = group;
-        const locked = new Set<number>();
+        // Fixed (pre-existing) assignments are pre-placed and can't be moved by any layer
+        const fixedHere = new Map<number, number | null>();
+        for (const a of group) if (isFixed(a)) fixedHere.set(a.employee_id, a.station_id);
+        const pool = fixedHere.size ? group.filter(a => !isFixed(a)) : group;
+        const locked = new Set<number>(fixedHere.keys());
         // Guarded station map — wraps a real Map but enforces caps on set()
         const stationMap = new Map<number, number>();
-        const _origSet = stationMap.set.bind(stationMap);
+        const _rawSet = stationMap.set.bind(stationMap);
+        const _rawDelete = stationMap.delete.bind(stationMap);
+        const _origSet = (empId: number, stationId: number): Map<number, number> =>
+          fixedHere.has(empId) ? stationMap : _rawSet(empId, stationId);
+        stationMap.delete = (empId: number): boolean => (fixedHere.has(empId) ? false : _rawDelete(empId));
+        for (const [eid, sid] of fixedHere) if (sid !== null) _rawSet(eid, sid);
         stationMap.set = function(empId: number, stationId: number): Map<number, number> {
+          if (fixedHere.has(empId)) return this;
           // Admin station: only admin-role employees or those with Admin explicitly in their stations
           if (adminStation && stationId === adminStation.id) {
             const role = empRoleMap.get(empId);
@@ -2947,6 +2969,7 @@ export function generateSchedule(month: string, options: GenerateOptions = {}): 
     // Apply best station assignments
     if (bestStationAssignments) {
       for (const a of result) {
+        if (isFixed(a)) continue;
         const key = `${a.employee_id}-${a.date}-${a.shift_id}`;
         const stationId = bestStationAssignments.get(key);
         a.station_id = stationId ?? (null as any);

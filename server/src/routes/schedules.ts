@@ -242,14 +242,22 @@ router.post('/generate', (req, res) => {
     db.prepare("DELETE FROM schedule_assignments WHERE date LIKE ? || '%'").run(month);
   }
 
-  const { assignments, warnings } = generateSchedule(month);
+  // Without clear, whatever is already scheduled (incl. manual edits) is kept as-is and
+  // the generator plans the rest of the month around it.
+  const existing = db.prepare(
+    "SELECT employee_id, shift_id, date, station_id FROM schedule_assignments WHERE date LIKE ? || '%'"
+  ).all(month) as { employee_id: number; shift_id: number; date: string; station_id: number | null }[];
+  const existingKeys = new Set(existing.map(a => `${a.employee_id}|${a.date}`));
+
+  const { assignments, warnings } = generateSchedule(month, { fixedAssignments: existing });
+  const toInsert = assignments.filter(a => !existingKeys.has(`${a.employee_id}|${a.date}`));
 
   // Batch insert
   const insert = db.prepare('INSERT OR IGNORE INTO schedule_assignments (employee_id, shift_id, date, station_id) VALUES (?, ?, ?, ?)');
   const insertAll = db.transaction(() => {
     let count = 0;
-    for (const a of assignments) {
-      const result = insert.run(a.employee_id, a.shift_id, a.date, (a as any).station_id ?? null);
+    for (const a of toInsert) {
+      const result = insert.run(a.employee_id, a.shift_id, a.date, a.station_id ?? null);
       if (result.changes > 0) count++;
     }
     return count;
@@ -258,9 +266,10 @@ router.post('/generate', (req, res) => {
   const inserted = insertAll();
 
   res.json({
-    generated: assignments.length,
+    generated: toInsert.length,
     inserted,
-    skipped: assignments.length - inserted,
+    skipped: toInsert.length - inserted,
+    kept: existing.length,
     warnings,
   });
 });
