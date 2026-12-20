@@ -7,7 +7,7 @@
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
     "start": "node dist/index.js",
-    "test": "node --import tsx --test test/scheduler.integration.test.ts test/api.integration.test.ts test/posts.integration.test.ts test/client-availability.test.ts",
+    "test": "node --import tsx --test test/scheduler.integration.test.ts test/api.integration.test.ts test/posts.integration.test.ts test/client-availability.test.ts test/client-utils.test.ts",
     "audit": "tsx test/audit-schedule.ts"
   },
   "dependencies": {

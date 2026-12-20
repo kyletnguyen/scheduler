@@ -5,11 +5,17 @@ import { useSchedule, useShifts, useWarnings, useDeleteAssignment, useUpdateAssi
 import { useEmployees } from '../../hooks/useEmployees';
 import { useTimeOff } from '../../hooks/useTimeOff';
 import { useStations, useUpdateStation } from '../../hooks/useStations';
-import { createAssignment, fetchSchedule } from '../../api/schedules';
+import { createAssignment, fetchSchedule, deleteAssignments } from '../../api/schedules';
 import { fetchTimeOff } from '../../api/timeOff';
 import AssignmentModal from './AssignmentModal';
 import AssignmentActionsModal from './AssignmentActionsModal';
 import StationStyleEditor from './StationStyleEditor';
+import GenerateDialog, { type GenerateMode } from './GenerateDialog';
+import {
+  bucketWarnings, parseWarning, compareBuckets, ptoConflictKeys, PEOPLE_BUCKET,
+  type IssueBucket, type ParsedWarning, type Severity,
+} from '../../utils/warnings';
+import { weekendDaysWorked } from '../../utils/weekends';
 import type { Shift, ScheduleAssignment, Employee, Station, TimeOffEntry } from '../../types';
 import {
   buildStationStyleMap, getStationStyle, chipStyle, benchShares, isAdminStation,
@@ -56,12 +62,22 @@ function Chip({ swatch, label, title }: { swatch: Swatch; label: React.ReactNode
   );
 }
 
-function severityOf(w: string): 'critical' | 'warn' | 'info' | 'suggestion' {
-  if (w.startsWith('CRITICAL:') || w.startsWith('SCHEDULE ERROR:')) return 'critical';
-  if (w.startsWith('INFO:')) return 'info';
-  if (w.startsWith('SUGGESTION:')) return 'suggestion';
-  return 'warn';
+/** Full-day PTO but still assigned: red outline + red text so it reads as a conflict, not as plain PTO. */
+function ConflictChip({ label }: { label: React.ReactNode }) {
+  return (
+    <span
+      className="inline-flex items-center justify-center h-[22px] w-[26px] rounded text-[12px] font-extrabold leading-none tracking-tighter whitespace-nowrap overflow-hidden"
+      style={{ backgroundColor: UI_COLORS.critical.bg, color: UI_COLORS.critical.fg, boxShadow: `inset 0 0 0 2px ${UI_COLORS.critical.fg}` }}
+    >
+      {label}
+    </span>
+  );
 }
+
+/** Station mix flag: actual share this many points (or more) away from the target is red. */
+const MIX_FLAG_POINTS = 10;
+
+const fmtDay = (iso: string) => format(new Date(iso + 'T00:00:00'), 'EEE M/d');
 
 export default function MonthGrid() {
   const [currentDate, setCurrentDate] = useState(new Date());
@@ -178,13 +194,10 @@ export default function MonthGrid() {
   const [showWarnings, setShowWarnings] = useState(true);
   const [coverageModal, setCoverageModal] = useState<{ date: string; shift: string } | null>(null);
   const [employeeDetail, setEmployeeDetail] = useState<number | null>(null);
-  const [confirmDialog, setConfirmDialog] = useState<{
-    title: string;
-    message: string;
-    confirmLabel: string;
-    confirmColor?: string;
-    onConfirm: () => void;
-  } | null>(null);
+  const [showGenerate, setShowGenerate] = useState(false);
+  const [generating, setGenerating] = useState(false);
+  // Assigned while on full-day PTO: the cell's quick-fix popover
+  const [conflictModal, setConflictModal] = useState<{ assignment: ScheduleAssignment; employee: Employee } | null>(null);
   const warnings = liveWarnings;
 
   // Arrow key navigation for coverage modal
@@ -212,6 +225,13 @@ export default function MonthGrid() {
     return () => window.removeEventListener('keydown', handler);
   }, [coverageModal, navigateCoverageDay]);
 
+  useEffect(() => {
+    if (!conflictModal) return;
+    const handler = (e: KeyboardEvent) => { if (e.key === 'Escape') setConflictModal(null); };
+    window.addEventListener('keydown', handler);
+    return () => window.removeEventListener('keydown', handler);
+  }, [conflictModal]);
+
   const start = startOfMonth(currentDate);
   const end = endOfMonth(currentDate);
   const days = eachDayOfInterval({ start, end });
@@ -230,33 +250,23 @@ export default function MonthGrid() {
     timeOffIndex.get(t.employee_id)!.set(t.date, t.off_type);
   }
 
-  // Index: date -> list of coverage issues (parsed from warnings)
+  // Assigned on a day with full-day PTO: shown as a conflict, never counted as coverage
+  const ptoConflicts = ptoConflictKeys(assignments, timeOff);
+  const isPtoConflict = (a: { employee_id: number; date: string }) => ptoConflicts.has(`${a.employee_id}-${a.date}`);
+
+  // Index: date -> list of issues (parsed from warnings). shift '' = not tied to one shift.
   const stationNames = stationsData.map(s => s.name);
-  const coverageByDate = new Map<string, { shift: string; station: string; severity: 'critical' | 'warn' | 'info' | 'suggestion'; message: string }[]>();
+  const coverageByDate = new Map<string, { shift: string; station: string; severity: Severity; message: string }[]>();
   for (const w of warnings) {
-    const dateMatch = w.match(/(\d{4}-\d{2}-\d{2})/);
-    if (!dateMatch) continue;
-    const date = dateMatch[1];
-
-    // Determine shift from warning text
-    const shiftMatch = w.match(/\((\w+)\)\s*$/) || w.match(/\b(AM|PM|Night)\b\s+shift/i);
-    const shift = shiftMatch ? shiftMatch[1] : '';
-
-    // Determine station
-    let station = '';
-    for (const sn of stationNames) {
-      if (w.includes(sn)) { station = sn; break; }
-    }
-
-    // Simplified message
-    const msg = w
-      .replace(/^(CRITICAL|SCHEDULE ERROR|PIVOTAL|SUGGESTION|INFO): /, '')
-      .replace(/on\s+\d{4}-\d{2}-\d{2}/, '')
-      .replace(/\s+/g, ' ')
-      .trim();
-
-    if (!coverageByDate.has(date)) coverageByDate.set(date, []);
-    coverageByDate.get(date)!.push({ shift, station, severity: severityOf(w), message: msg });
+    const p = parseWarning(w, stationNames, employees);
+    if (!p?.date) continue;
+    if (!coverageByDate.has(p.date)) coverageByDate.set(p.date, []);
+    coverageByDate.get(p.date)!.push({
+      shift: p.shift ? SHIFT_NAME[p.shift] : '',
+      station: p.station ?? '',
+      severity: p.severity,
+      message: p.station ? `${p.station}: ${p.message}` : p.message,
+    });
   }
 
   // Cross-shift index: employees assigned to a shift different from their default
@@ -313,6 +323,7 @@ export default function MonthGrid() {
     deleteAssignment.mutate(a.id, {
       onSuccess: () => {
         setActionsModal(null);
+        setConflictModal(null);
         toast((t) => (
           <span className="flex items-center gap-3 text-sm">
             <span>Removed {what}</span>
@@ -337,6 +348,40 @@ export default function MonthGrid() {
       },
       onError: (err) => toast.error(err.message),
     });
+  };
+
+  // ── Auto-generate (keep / replace from today / replace month) ──
+  const todayStr = format(new Date(), 'yyyy-MM-dd');
+  const todayInMonth = todayStr.startsWith(month);
+  const fromTodayIds = assignments.filter(a => a.date >= todayStr).map(a => a.id);
+
+  const runGenerate = async (mode: GenerateMode) => {
+    setGenerating(true);
+    try {
+      let removed = 0;
+      if (mode === 'from-today' && fromTodayIds.length > 0) {
+        // Past days stay; everything from today on is regenerated around them.
+        removed = await deleteAssignments(fromTodayIds);
+      } else if (mode === 'replace') {
+        removed = assignments.length;
+      }
+      const data = await generateSchedule.mutateAsync({ clear: mode === 'replace' });
+      setShowGenerate(false);
+      setShowWarnings(true);
+      const parts = [
+        removed > 0 ? `removed ${removed}` : null,
+        mode !== 'replace' ? `kept ${data.kept ?? 0}` : null,
+        `added ${data.inserted}`,
+      ].filter(Boolean).join(', ');
+      toast.success(parts.charAt(0).toUpperCase() + parts.slice(1), { duration: 6000 });
+    } catch (err) {
+      // A partial delete leaves fewer assignments — refresh so the grid shows what is there.
+      qc.invalidateQueries({ queryKey: ['schedule', month] });
+      qc.invalidateQueries({ queryKey: ['warnings', month] });
+      toast.error(err instanceof Error ? err.message : 'Failed to generate schedule');
+    } finally {
+      setGenerating(false);
+    }
   };
 
   // ── PDF exports ──
@@ -383,161 +428,152 @@ export default function MonthGrid() {
     }
   };
 
-  const todayStr = format(new Date(), 'yyyy-MM-dd');
+  // Issues banner for the visible shift(s): station cards + a People card, criticals first.
+  // Nothing the server reports is dropped, so the critical count matches the server's.
+  const issueBuckets = bucketWarnings(warnings, stationsData, shiftFilter, employees);
+  const employeeByName = new Map(employees.map(e => [e.name, e]));
 
-  // Pre-compute warnings grouped by shift for display above the grid
-  type ShiftIssue = { severity: 'critical' | 'warn' | 'info' | 'suggestion'; date: string; msg: string; station: string };
-  const warningsByShift = (() => {
-    const result: Record<ShiftKey, { stationIssues: Map<string, ShiftIssue[]>; noCoverageDates: string[] }> = {
-      am: { stationIssues: new Map(), noCoverageDates: [] },
-      pm: { stationIssues: new Map(), noCoverageDates: [] },
-      night: { stationIssues: new Map(), noCoverageDates: [] },
-    };
-    const sNames = stationsData.map(s => s.name);
+  /** Short "where" for an assignment: station code, else the shift code. */
+  const stationCodeOf = (a: ScheduleAssignment) =>
+    a.station_name ? getStationDisplay(a.station_name).code : SHIFT_CHIP[a.shift_name]?.code ?? a.shift_name;
 
-    for (const w of warnings) {
-      // "No coverage" warnings
-      const noCovrMatch = w.match(/No coverage for (\w+) shift on (\d{4}-\d{2}-\d{2})/);
-      if (noCovrMatch) {
-        const shift = noCovrMatch[1].toLowerCase() as ShiftKey;
-        const dateStr = format(new Date(noCovrMatch[2] + 'T00:00:00'), 'EEE M/d');
-        if (result[shift]) result[shift].noCoverageDates.push(dateStr);
-        continue;
-      }
+  /** The assignment behind a "scheduled but has full-day PTO" warning, while it still exists. */
+  const conflictFor = (issue: ParsedWarning) => {
+    if (issue.kind !== 'pto-conflict' || !issue.employee || !issue.date) return null;
+    const emp = employeeByName.get(issue.employee);
+    const a = emp ? assignmentIndex.get(`${emp.id}-${issue.date}`) : undefined;
+    return emp && a && isPtoConflict(a) ? { emp, a } : null;
+  };
 
-      // Station-specific warnings
-      let matchedStation = '';
-      for (const sn of sNames) {
-        if (w.includes(sn)) { matchedStation = sn; break; }
-      }
-      if (!matchedStation) continue;
+  const issuePrefix = (i: ParsedWarning) => {
+    const parts = [shiftFilter === 'all' && i.shift ? SHIFT_NAME[i.shift] : null, i.date ? fmtDay(i.date) : null].filter(Boolean);
+    return parts.length ? `${parts.join(' ')}: ` : '';
+  };
 
-      const shiftMatch = w.match(/\((\w+)\)\s*$/) || w.match(/\b(AM|PM|Night)\b\s+shift/i);
-      const shift = (shiftMatch ? shiftMatch[1].toLowerCase() : '') as ShiftKey;
-      if (!result[shift]) continue;
+  const renderIssueCard = (bucket: IssueBucket) => {
+    const isPeople = bucket.key === PEOPLE_BUCKET;
+    const sd = isPeople ? null : getStationDisplay(bucket.key);
+    const head = sd ? { bg: sd.bg, fg: sd.fg } : { bg: '#e5e7eb', fg: '#1f2937' };
+    const criticalIssues = bucket.issues.filter(i => i.severity === 'critical');
+    const warnIssues = bucket.issues.filter(i => i.severity === 'warn');
+    const noteIssues = bucket.issues.filter(i => i.severity === 'info' || i.severity === 'suggestion');
 
-      const clean = w.replace(/^(CRITICAL|SCHEDULE ERROR|PIVOTAL|SUGGESTION|INFO): /, '');
-      const dateMatch = clean.match(/(\d{4}-\d{2}-\d{2})/);
-      const dateStr = dateMatch ? format(new Date(dateMatch[1] + 'T00:00:00'), 'EEE M/d') : '';
-      const msg = clean
-        .replace(matchedStation, '')
-        .replace(/\s*\(\w+\)\s*$/, '')
-        .replace(/on\s+\d{4}-\d{2}-\d{2}/, '')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .replace(/^[—\-–\s]+/, '');
-
-      const map = result[shift].stationIssues;
-      if (!map.has(matchedStation)) map.set(matchedStation, []);
-      map.get(matchedStation)!.push({ severity: severityOf(w), date: dateStr, msg, station: matchedStation });
+    // Group notes by message pattern (aggregate dates)
+    const notesByMsg = new Map<string, string[]>();
+    for (const issue of noteIssues) {
+      const key = `${shiftFilter === 'all' && issue.shift ? `${SHIFT_NAME[issue.shift]} · ` : ''}${issue.message}`;
+      if (!notesByMsg.has(key)) notesByMsg.set(key, []);
+      if (issue.date) notesByMsg.get(key)!.push(fmtDay(issue.date));
     }
-    return result;
-  })();
 
-  // Issues panel for one shift — criticals first, minimum 12px text
-  const renderShiftWarnings = (shiftKey: ShiftKey) => {
-    const data = warningsByShift[shiftKey];
-    const all = [...data.stationIssues.values()].flat();
-    const critCount = data.noCoverageDates.length + all.filter(i => i.severity === 'critical').length;
-    const warnCount = all.filter(i => i.severity === 'warn').length;
-    const noteCount = all.filter(i => i.severity === 'info' || i.severity === 'suggestion').length;
-    if (critCount + warnCount + noteCount === 0) return null;
+    return (
+      <div key={bucket.key} className={`border border-gray-200 rounded overflow-hidden ${isPeople ? 'col-span-2' : ''}`}>
+        <div className="px-2 py-1 flex items-center justify-between gap-2" style={{ backgroundColor: head.bg, color: head.fg }}>
+          <span className="text-xs font-bold truncate">
+            {sd ? `${sd.code} · ${bucket.key}` : 'People'}
+          </span>
+          <span className="text-xs font-semibold shrink-0">
+            {bucket.critical > 0
+              ? <span style={{ color: UI_COLORS.critical.fg }}>{bucket.critical} critical</span>
+              : bucket.issues.length}
+          </span>
+        </div>
+        <div className="px-2 py-1 max-h-[160px] overflow-y-auto space-y-0.5">
+          {criticalIssues.map((issue, i) => {
+            const conflict = conflictFor(issue);
+            return (
+              <div key={`c${i}`} className="flex items-start gap-1 text-xs" style={{ color: UI_COLORS.critical.fg }}>
+                <span className="shrink-0 font-bold">!</span>
+                <span className="font-medium flex-1 min-w-0">
+                  {issuePrefix(issue)}
+                  {conflict
+                    ? <>{conflict.emp.name} — <b>PTO · still on {stationCodeOf(conflict.a)}</b> ({conflict.a.shift_name})</>
+                    : issue.message}
+                </span>
+                {conflict && (
+                  <button
+                    onClick={() => removeAssignment(conflict.a, conflict.emp)}
+                    disabled={deleteAssignment.isPending}
+                    className="shrink-0 px-1.5 py-0.5 rounded border font-semibold bg-white hover:bg-red-50 disabled:opacity-50"
+                    style={{ borderColor: UI_COLORS.critical.fg }}
+                    title={`Remove ${conflict.emp.name}'s ${conflict.a.shift_name} assignment on ${fmtDay(conflict.a.date)} (can undo)`}
+                  >
+                    Remove assignment
+                  </button>
+                )}
+              </div>
+            );
+          })}
+          {warnIssues.map((issue, i) => (
+            <div key={`w${i}`} className="flex items-start gap-1 text-xs" style={{ color: UI_COLORS.warning.fg }}>
+              <span className="shrink-0 font-bold">~</span>
+              <span>{issuePrefix(issue)}{issue.message}</span>
+            </div>
+          ))}
+          {[...notesByMsg.entries()].map(([msg, dates]) => (
+            <div key={msg} className="text-xs text-gray-600 mt-0.5">
+              <div className="flex items-start gap-1">
+                <span className="shrink-0">·</span>
+                <span>{msg}{dates.length > 0 && <span className="text-gray-500"> ({dates.length}d)</span>}</span>
+              </div>
+              {dates.length > 0 && (
+                <div className="flex flex-wrap gap-0.5 ml-3 mt-0.5">
+                  {dates.slice(0, 6).map(d => (
+                    <span key={d} className="bg-gray-100 text-gray-700 text-xs px-1 rounded">{d}</span>
+                  ))}
+                  {dates.length > 6 && <span className="text-xs text-gray-500">+{dates.length - 6} more</span>}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  };
 
-    const tone = critCount > 0 ? UI_COLORS.critical : warnCount > 0 ? UI_COLORS.warning : { bg: '#f3f4f6', fg: '#374151' };
-    const stationCards = [...data.stationIssues.entries()].sort(([, a], [, b]) => {
-      const ca = a.filter(i => i.severity === 'critical').length;
-      const cb = b.filter(i => i.severity === 'critical').length;
-      if (ca !== cb) return cb - ca;
-      const wa = a.filter(i => i.severity === 'warn').length;
-      const wb = b.filter(i => i.severity === 'warn').length;
-      if (wa !== wb) return wb - wa;
-      return b.length - a.length;
-    });
+  // Issues panel — criticals first, minimum 12px text
+  const renderIssuesPanel = () => {
+    const { noCoverage, stations: stationBuckets, people, counts } = issueBuckets;
+    if (counts.total === 0) return null;
 
-    const counts = [
-      critCount > 0 ? `${critCount} critical` : null,
-      warnCount > 0 ? `${warnCount} warning${warnCount !== 1 ? 's' : ''}` : null,
-      noteCount > 0 ? `${noteCount} note${noteCount !== 1 ? 's' : ''}` : null,
+    const tone = counts.critical > 0 ? UI_COLORS.critical : counts.warn > 0 ? UI_COLORS.warning : { bg: '#f3f4f6', fg: '#374151' };
+    const cards = [...stationBuckets, ...(people.issues.length > 0 ? [people] : [])].sort(compareBuckets);
+    const label = shiftFilter === 'all' ? 'All shifts' : `${SHIFT_NAME[shiftFilter]} shift`;
+    const countsText = [
+      counts.critical > 0 ? `${counts.critical} critical` : null,
+      counts.warn > 0 ? `${counts.warn} warning${counts.warn !== 1 ? 's' : ''}` : null,
+      counts.note > 0 ? `${counts.note} note${counts.note !== 1 ? 's' : ''}` : null,
     ].filter(Boolean).join(' · ');
 
     return (
-      <div key={shiftKey} className="mb-3 border rounded-lg overflow-hidden bg-white" style={{ borderColor: tone.fg + '55' }}>
+      <div className="mb-3 border rounded-lg overflow-hidden bg-white" style={{ borderColor: tone.fg + '55' }}>
         <div className="flex items-center justify-between px-3 py-2 border-b" style={{ backgroundColor: tone.bg, color: tone.fg, borderColor: tone.fg + '33' }}>
           <span className="text-sm font-bold flex items-center gap-2">
             <span className="w-5 h-5 rounded-full text-xs font-bold flex items-center justify-center bg-white" style={{ color: tone.fg }} aria-hidden>!</span>
-            {SHIFT_NAME[shiftKey]} shift — {counts}
+            {label} — {countsText}
           </span>
           <button onClick={() => setShowWarnings(false)} className="text-[12px] font-medium min-h-[44px] -my-2 px-2 underline-offset-2 hover:underline">Hide issues</button>
         </div>
 
         {/* No coverage dates (critical) */}
-        {data.noCoverageDates.length > 0 && (
+        {noCoverage.length > 0 && (
           <div className="px-3 py-2 border-b border-gray-100">
             <div className="text-xs font-bold mb-1" style={{ color: UI_COLORS.critical.fg }}>! No staff assigned:</div>
             <div className="flex flex-wrap gap-1">
-              {data.noCoverageDates.map(d => (
-                <span key={d} className="text-xs px-1.5 py-0.5 rounded font-semibold" style={{ backgroundColor: UI_COLORS.critical.bg, color: UI_COLORS.critical.fg }}>{d}</span>
-              ))}
+              {noCoverage.map(i => {
+                const d = `${shiftFilter === 'all' && i.shift ? `${SHIFT_NAME[i.shift]} ` : ''}${i.date ? fmtDay(i.date) : ''}`;
+                return (
+                  <span key={i.raw} className="text-xs px-1.5 py-0.5 rounded font-semibold" style={{ backgroundColor: UI_COLORS.critical.bg, color: UI_COLORS.critical.fg }}>{d}</span>
+                );
+              })}
             </div>
           </div>
         )}
 
-        {/* Station cards — stations with criticals first */}
-        {stationCards.length > 0 && (
+        {/* Station cards and the People card — most criticals first */}
+        {cards.length > 0 && (
           <div className="p-2 grid grid-cols-2 xl:grid-cols-4 gap-2">
-            {stationCards.map(([stationName, issues]) => {
-              const sd = getStationDisplay(stationName);
-              const criticalIssues = issues.filter(i => i.severity === 'critical');
-              const warnIssues = issues.filter(i => i.severity === 'warn');
-              const noteIssues = issues.filter(i => i.severity === 'info' || i.severity === 'suggestion');
-
-              // Group notes by message pattern (aggregate dates)
-              const notesByMsg = new Map<string, string[]>();
-              for (const issue of noteIssues) {
-                if (!notesByMsg.has(issue.msg)) notesByMsg.set(issue.msg, []);
-                if (issue.date) notesByMsg.get(issue.msg)!.push(issue.date);
-              }
-
-              return (
-                <div key={stationName} className="border border-gray-200 rounded overflow-hidden">
-                  <div className="px-2 py-1 flex items-center justify-between gap-2" style={{ backgroundColor: sd.bg, color: sd.fg }}>
-                    <span className="text-xs font-bold truncate">{sd.code} · {stationName}</span>
-                    <span className="text-xs font-semibold shrink-0">
-                      {criticalIssues.length > 0 && <span style={{ color: UI_COLORS.critical.fg }}>{criticalIssues.length} critical</span>}
-                      {criticalIssues.length === 0 && issues.length}
-                    </span>
-                  </div>
-                  <div className="px-2 py-1 max-h-[160px] overflow-y-auto space-y-0.5">
-                    {criticalIssues.map((issue, i) => (
-                      <div key={`c${i}`} className="flex items-start gap-1 text-xs" style={{ color: UI_COLORS.critical.fg }}>
-                        <span className="shrink-0 font-bold">!</span>
-                        <span className="font-medium">{issue.date ? `${issue.date}: ` : ''}{issue.msg}</span>
-                      </div>
-                    ))}
-                    {warnIssues.map((issue, i) => (
-                      <div key={`w${i}`} className="flex items-start gap-1 text-xs" style={{ color: UI_COLORS.warning.fg }}>
-                        <span className="shrink-0 font-bold">~</span>
-                        <span>{issue.date ? `${issue.date}: ` : ''}{issue.msg}</span>
-                      </div>
-                    ))}
-                    {[...notesByMsg.entries()].map(([msg, dates]) => (
-                      <div key={msg} className="text-xs text-gray-600 mt-0.5">
-                        <div className="flex items-start gap-1">
-                          <span className="shrink-0">·</span>
-                          <span>{msg} <span className="text-gray-500">({dates.length}d)</span></span>
-                        </div>
-                        <div className="flex flex-wrap gap-0.5 ml-3 mt-0.5">
-                          {dates.slice(0, 6).map(d => (
-                            <span key={d} className="bg-gray-100 text-gray-700 text-xs px-1 rounded">{d}</span>
-                          ))}
-                          {dates.length > 6 && <span className="text-xs text-gray-500">+{dates.length - 6} more</span>}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              );
-            })}
+            {cards.map(renderIssueCard)}
           </div>
         )}
       </div>
@@ -549,6 +585,14 @@ export default function MonthGrid() {
     const assignment = assignmentIndex.get(`${emp.id}-${dateStr}`);
     const offType = timeOffIndex.get(emp.id)?.get(dateStr);
 
+    if (offType === 'full' && assignment) {
+      // Conflict: full-day PTO but still on the schedule. Doesn't count as coverage.
+      const where = stationCodeOf(assignment);
+      return {
+        content: <ConflictChip label="PTO" />,
+        title: `${emp.name} — PTO · still on ${where} (${assignment.shift_name}${assignment.station_name ? ` @ ${assignment.station_name}` : ''}). Not counted as coverage — click to remove the assignment.`,
+      };
+    }
     if (offType === 'full') {
       return { content: <Chip swatch={PALETTE.pto} label="PTO" />, title: `${emp.name} — PTO (full day)` };
     }
@@ -619,7 +663,7 @@ export default function MonthGrid() {
   const groupLabelOf = (shift: string) => shift === 'am' ? 'AM' : shift === 'pm' ? 'PM' : shift.charAt(0).toUpperCase() + shift.slice(1);
 
   const issuesForHeader = (dStr: string) =>
-    (coverageByDate.get(dStr) ?? []).filter(i => visibleShiftNames.has(i.shift));
+    (coverageByDate.get(dStr) ?? []).filter(i => i.shift === '' || visibleShiftNames.has(i.shift));
 
   const legendItems: { key: string; swatch: Swatch; code: string; label: string }[] = [
     { key: 'pm', swatch: PALETTE.pm, code: 'PM', label: 'PM shift' },
@@ -679,28 +723,12 @@ export default function MonthGrid() {
             )}
           </div>
           <button
-            onClick={() => {
-              setConfirmDialog({
-                title: 'Auto-Generate Schedule',
-                message: `Generate schedule for ${format(currentDate, 'MMMM yyyy')}? This will remove all existing assignments for this month, including any manual or forced assignments.`,
-                confirmLabel: 'Generate',
-                onConfirm: () => {
-                  setConfirmDialog(null);
-                  generateSchedule.mutate({ clear: true }, {
-                    onSuccess: (data) => {
-                      toast.success(`Generated ${data.inserted} assignments`);
-                      setShowWarnings(true);
-                    },
-                    onError: (err) => toast.error(err.message),
-                  });
-                },
-              });
-            }}
-            disabled={generateSchedule.isPending}
+            onClick={() => setShowGenerate(true)}
+            disabled={generating}
             className="px-3 min-h-[44px] text-white rounded text-sm font-medium hover:opacity-90 disabled:opacity-50"
             style={{ backgroundColor: UI_COLORS.primary }}
           >
-            {generateSchedule.isPending ? 'Generating...' : 'Auto-Generate'}
+            {generating ? 'Generating…' : 'Auto-Generate'}
           </button>
           <button
             onClick={() => setCurrentDate(subMonths(currentDate, 1))}
@@ -745,6 +773,11 @@ export default function MonthGrid() {
             <span>{li.label}</span>
           </span>
         ))}
+        {ptoConflicts.size > 0 && (
+          <span className="flex items-center gap-1.5 font-semibold" style={{ color: UI_COLORS.critical.fg }}>
+            <ConflictChip label="PTO" /> PTO but still scheduled ({ptoConflicts.size})
+          </span>
+        )}
         <span className="flex items-center gap-1.5"><span className="font-bold">*</span> covers 2nd half</span>
         <span className="flex items-center gap-1.5">
           <span className="inline-block w-[26px] h-[22px] rounded border border-[#b8bec8] bg-[#eef0f3]" aria-hidden /> Weekend
@@ -825,7 +858,7 @@ export default function MonthGrid() {
 
       {/* Issues for the visible shift(s) */}
       {showWarnings ? (
-        visibleShiftKeys.map(k => renderShiftWarnings(k))
+        renderIssuesPanel()
       ) : (
         <button onClick={() => setShowWarnings(true)} className="mb-3 min-h-[44px] text-sm font-medium hover:underline" style={{ color: UI_COLORS.primary }}>
           Show issues
@@ -944,11 +977,17 @@ export default function MonthGrid() {
                       const dow = getDay(day);
                       const offType = timeOffIndex.get(emp.id)?.get(dateStr);
                       const { content, title } = renderCellContent(emp, dateStr, dow === 0 || dow === 6);
+                      const conflictAssignment = offType === 'full' ? assignmentIndex.get(`${emp.id}-${dateStr}`) : undefined;
+                      const clickable = offType !== 'full' || !!conflictAssignment;
                       return (
                         <td
                           key={dateStr}
-                          onClick={() => offType !== 'full' && handleCellClick(emp, dateStr)}
-                          className={`text-center p-0 h-[28px] border-b border-gray-200 transition-colors hover:bg-blue-50 ${offType === 'full' ? 'cursor-default' : 'cursor-pointer'} ${dayColClass(day)}`}
+                          onClick={() => {
+                            if (conflictAssignment) setConflictModal({ assignment: conflictAssignment, employee: emp });
+                            else if (offType !== 'full') handleCellClick(emp, dateStr);
+                          }}
+                          className={`text-center p-0 h-[28px] border-b border-gray-200 transition-colors hover:bg-blue-50 ${clickable ? 'cursor-pointer' : 'cursor-default'} ${dayColClass(day)}`}
+                          style={conflictAssignment ? { backgroundColor: UI_COLORS.critical.bg } : undefined}
                           title={title}
                         >
                           <div className="flex items-center justify-center">{content}</div>
@@ -1020,7 +1059,7 @@ export default function MonthGrid() {
               {shiftFilter !== 'all' && <span className="font-medium text-gray-600"> · {SHIFT_NAME[shiftFilter]} staff</span>}
             </h3>
             <span className="text-xs text-gray-600">
-              Stations: actual share of bench days / target from weights (Admin excluded). <span className="font-bold" style={{ color: UI_COLORS.critical.fg }}>Red</span> = more than 10 points off.
+              Stations: actual share of bench days / target from weights (Admin excluded). <span className="font-bold" style={{ color: UI_COLORS.critical.fg }}>Red</span> = {MIX_FLAG_POINTS} or more points off.
             </span>
           </div>
           {(() => {
@@ -1051,15 +1090,15 @@ export default function MonthGrid() {
               <table className="text-[12px] w-full">
                 <thead>
                   <tr className="bg-gray-100 border-b-2 border-gray-300">
-                    <th className="text-left px-4 py-2.5 font-bold text-gray-700 sticky left-0 bg-gray-100 z-10">Employee</th>
-                    <th className="text-center px-3 py-2.5 font-bold text-gray-700">Target</th>
+                    <th className="text-left px-3 py-2.5 font-bold text-gray-700 sticky left-0 bg-gray-100 z-10">Employee</th>
+                    <th className="text-center px-2 py-2.5 font-bold text-gray-700">Target</th>
                     {weeks.map((wk, i) => (
-                      <th key={i} className="text-center px-2 py-2.5 font-bold text-gray-700 whitespace-nowrap">{wk.label}</th>
+                      <th key={i} className="text-center px-1.5 py-2.5 font-bold text-gray-700 whitespace-nowrap">{wk.label}</th>
                     ))}
-                    <th className="text-center px-3 py-2.5 font-bold text-gray-700">Total</th>
-                    <th className="text-center px-3 py-2.5 font-bold text-gray-700">PTO</th>
-                    <th className="text-center px-3 py-2.5 font-bold text-gray-700">Wknd</th>
-                    <th className="text-left px-3 py-2.5 font-bold text-gray-700">Stations <span className="font-normal text-gray-600">(actual / target)</span></th>
+                    <th className="text-center px-2 py-2.5 font-bold text-gray-700">Total</th>
+                    <th className="text-center px-2 py-2.5 font-bold text-gray-700">PTO</th>
+                    <th className="text-center px-2 py-2.5 font-bold text-gray-700 leading-tight" title="Saturdays and Sundays worked this month (days, not weekends)">Wknd days</th>
+                    <th className="text-left px-2 py-2.5 font-bold text-gray-700">Stations <span className="font-normal text-gray-600">(actual / target)</span></th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1068,10 +1107,8 @@ export default function MonthGrid() {
                     const empDates = new Set(empAssignments.map(a => a.date));
                     const totalDays = empDates.size;
                     const target = emp.target_hours_week;
-                    const wkndDays = [...empDates].filter(d => {
-                      const dow = getDay(new Date(d + 'T00:00:00'));
-                      return dow === 0 || dow === 6;
-                    }).length;
+                    // Same helper as the personal PDF's "Weekend days worked"
+                    const wknd = weekendDaysWorked(empDates);
                     const totalHours = totalDays * 8;
                     const empTimeOffDays = days.filter(d => timeOffIndex.get(emp.id)?.has(format(d, 'yyyy-MM-dd'))).length;
 
@@ -1110,22 +1147,22 @@ export default function MonthGrid() {
                           </tr>
                         )}
                         <tr className={`border-b border-gray-100 hover:bg-blue-50/40 transition-colors ${isEven ? 'bg-white' : 'bg-gray-50/60'}`}>
-                          <td className={`sticky left-0 z-10 px-4 py-2 font-semibold text-gray-800 ${isEven ? 'bg-white' : 'bg-gray-50'}`}>
-                            <div className="flex items-center gap-1.5 whitespace-nowrap">
-                              <span>{emp.name}</span>
+                          <td className={`sticky left-0 z-10 px-3 py-2 font-semibold text-gray-800 ${isEven ? 'bg-white' : 'bg-gray-50'}`}>
+                            <div className="flex items-center gap-x-1.5 gap-y-0.5 flex-wrap">
+                              <span className="whitespace-nowrap">{emp.name}</span>
                               <span className="text-xs px-1.5 py-0.5 rounded font-medium bg-gray-100 text-gray-700">{emp.role === 'admin' ? 'SUP' : emp.role.toUpperCase()}</span>
-                              {emp.employment_type === 'per-diem' && <span className="text-xs text-gray-600">per diem</span>}
-                              {emp.employment_type === 'part-time' && <span className="text-xs text-gray-600">part-time</span>}
+                              {emp.employment_type === 'per-diem' && <span className="text-xs text-gray-600 whitespace-nowrap">per diem</span>}
+                              {emp.employment_type === 'part-time' && <span className="text-xs text-gray-600 whitespace-nowrap">part-time</span>}
                             </div>
                           </td>
-                          <td className="text-center px-3 py-2 text-gray-600 font-medium">{target}h</td>
+                          <td className="text-center px-2 py-2 text-gray-600 font-medium">{target}h</td>
                           {weeks.map((wk, i) => {
                             const wkDays = [...wk.dates].filter(d => empDates.has(d)).length;
                             const wkHours = wkDays * 8;
                             const over = wkHours > target;
                             const under = wkHours < target && wk.dates.size >= 5;
                             return (
-                              <td key={i} className="text-center px-2 py-2">
+                              <td key={i} className="text-center px-1.5 py-2">
                                 <span
                                   className={`font-semibold ${over || under ? 'px-1.5 py-0.5 rounded' : 'text-gray-700'}`}
                                   style={over ? { backgroundColor: UI_COLORS.critical.bg, color: UI_COLORS.critical.fg } : under ? { backgroundColor: UI_COLORS.warning.bg, color: UI_COLORS.warning.fg } : undefined}
@@ -1136,22 +1173,23 @@ export default function MonthGrid() {
                               </td>
                             );
                           })}
-                          <td className="text-center px-3 py-2">
+                          <td className="text-center px-2 py-2">
                             <span className="font-bold text-gray-800 bg-gray-100 px-2 py-0.5 rounded">{totalHours}h</span>
                           </td>
-                          <td className="text-center px-3 py-2">
+                          <td className="text-center px-2 py-2">
                             <span className={empTimeOffDays > 0 ? 'font-bold text-gray-900' : 'text-gray-500'}>{empTimeOffDays}</span>
                           </td>
-                          <td className="text-center px-3 py-2">
-                            <span className={wkndDays > 0 ? 'font-semibold text-gray-900' : 'text-gray-500'}>{wkndDays}</span>
+                          <td className="text-center px-2 py-2" title={wknd.count > 0 ? `Weekend days worked: ${wknd.label}` : 'No weekend days'}>
+                            <span className={wknd.count > 0 ? 'font-semibold text-gray-900' : 'text-gray-500'}>{wknd.count}</span>
                           </td>
-                          <td className="px-3 py-2 min-w-[300px]">
+                          {/* Chips wrap — no fixed min width, so the table fits at 1280px */}
+                          <td className="px-2 py-2 min-w-[170px]">
                             <div className="flex flex-wrap gap-1">
                               {stationRows.map(r => {
                                 const sd = getStationDisplay(r.name);
                                 const actualPct = Math.round(r.actual * 100);
                                 const targetPct = Math.round(r.target * 100);
-                                const off = hasTarget && benchDays > 0 && Math.abs(actualPct - targetPct) > 10;
+                                const off = hasTarget && benchDays > 0 && Math.abs(actualPct - targetPct) >= MIX_FLAG_POINTS;
                                 return (
                                   <span
                                     key={r.name}
@@ -1159,7 +1197,7 @@ export default function MonthGrid() {
                                     style={off
                                       ? { backgroundColor: UI_COLORS.critical.bg, color: UI_COLORS.critical.fg, ['--tw-ring-color' as string]: UI_COLORS.critical.fg }
                                       : { backgroundColor: sd.bg, color: sd.fg }}
-                                    title={`${r.name}: ${r.count} of ${benchDays} bench day${benchDays !== 1 ? 's' : ''} (${actualPct}%)${hasTarget ? `; target ${targetPct}% from weights` : '; no station weights set'}${off ? ' — more than 10 points off' : ''}`}
+                                    title={`${r.name}: ${r.count} of ${benchDays} bench day${benchDays !== 1 ? 's' : ''} (${actualPct}%)${hasTarget ? `; target ${targetPct}% from weights` : '; no station weights set'}${off ? ` — ${MIX_FLAG_POINTS} or more points off` : ''}`}
                                   >
                                     {sd.code} {actualPct}%{hasTarget ? ` / ${targetPct}%` : ''}
                                   </span>
@@ -1206,46 +1244,71 @@ export default function MonthGrid() {
         />
       )}
 
-      {/* Confirm Dialog */}
-      {confirmDialog && (
-        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50" onClick={() => setConfirmDialog(null)}>
-          <div className="bg-white rounded-xl shadow-2xl w-full max-w-sm mx-4 overflow-hidden" onClick={e => e.stopPropagation()}>
-            <div className="px-5 py-4">
-              <h3 className="text-base font-bold text-gray-900">{confirmDialog.title}</h3>
-              <p className="text-sm text-gray-600 mt-2 leading-relaxed">{confirmDialog.message}</p>
-            </div>
-            <div className="px-5 py-3 bg-gray-50 flex justify-end gap-2 border-t border-gray-100">
-              <button
-                onClick={() => setConfirmDialog(null)}
-                className="px-4 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={confirmDialog.onConfirm}
-                className={`px-4 py-2 text-sm font-medium text-white rounded-lg hover:opacity-90 ${confirmDialog.confirmColor ?? ''}`}
-                style={confirmDialog.confirmColor ? undefined : { backgroundColor: UI_COLORS.primary }}
-              >
-                {confirmDialog.confirmLabel}
-              </button>
+      {showGenerate && (
+        <GenerateDialog
+          monthLabel={format(currentDate, 'MMMM yyyy')}
+          total={assignments.length}
+          fromToday={fromTodayIds.length}
+          todayLabel={todayInMonth ? fmtDay(todayStr) : null}
+          busy={generating}
+          onGenerate={runGenerate}
+          onClose={() => setShowGenerate(false)}
+        />
+      )}
+
+      {/* Full-day PTO but still assigned: quick fix */}
+      {conflictModal && (() => {
+        const { assignment: a, employee: emp } = conflictModal;
+        const where = stationCodeOf(a);
+        return (
+          <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50" onClick={() => setConflictModal(null)}>
+            <div role="dialog" aria-modal="true" className="bg-white rounded-xl shadow-2xl w-full max-w-sm mx-4 overflow-hidden" onClick={e => e.stopPropagation()}>
+              <div className="px-5 py-3 border-b" style={{ backgroundColor: UI_COLORS.critical.bg, color: UI_COLORS.critical.fg, borderColor: UI_COLORS.critical.fg + '33' }}>
+                <h3 className="text-base font-bold">{emp.name} — PTO · still on {where}</h3>
+                <p className="text-xs font-medium">{format(new Date(a.date + 'T00:00:00'), 'EEEE, MMM d')} · {a.shift_name}{a.station_name ? ` @ ${a.station_name}` : ''}</p>
+              </div>
+              <p className="px-5 py-4 text-sm text-gray-700 leading-relaxed">
+                {emp.name} has full-day PTO but is still on the schedule. This assignment is <b>not counted as coverage</b>
+                {a.station_name ? <> — {a.station_name} is short until someone else is placed there</> : null}.
+              </p>
+              <div className="px-5 py-3 bg-gray-50 flex justify-end gap-2 border-t border-gray-100">
+                <button
+                  onClick={() => { setConflictModal(null); setActionsModal({ assignment: a, employee: emp }); }}
+                  className="px-3 min-h-[44px] text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50"
+                >
+                  Other actions…
+                </button>
+                <button
+                  onClick={() => removeAssignment(a, emp)}
+                  disabled={deleteAssignment.isPending}
+                  autoFocus
+                  className="px-4 min-h-[44px] text-sm font-semibold text-white rounded-lg hover:opacity-90 disabled:opacity-50"
+                  style={{ backgroundColor: UI_COLORS.critical.fg }}
+                >
+                  Remove assignment
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Coverage Gap Modal */}
       {coverageModal && (() => {
         const { date, shift } = coverageModal;
         const dayDate = new Date(date + 'T00:00:00');
         const issues = (coverageByDate.get(date) ?? [])
-          .filter(i => i.shift === shift)
+          .filter(i => i.shift === shift || i.shift === '')
           .sort((a, b) => (a.severity === 'critical' ? 0 : 1) - (b.severity === 'critical' ? 0 : 1));
         const allDayIssues = coverageByDate.get(date) ?? [];
         const hasCrit = issues.some(i => i.severity === 'critical');
         const headerTone = hasCrit ? UI_COLORS.critical : issues.length > 0 ? UI_COLORS.warning : { bg: '#e7f5ec', fg: '#18502a' };
 
-        // Find who's working this shift on this date
-        const shiftAssignments = assignments.filter(a => a.date === date && a.shift_name === shift);
+        // Who's working this shift on this date. Someone on full-day PTO is listed apart
+        // and does not count toward coverage.
+        const onShift = assignments.filter(a => a.date === date && a.shift_name === shift);
+        const shiftAssignments = onShift.filter(a => !isPtoConflict(a));
+        const conflictAssignments = onShift.filter(a => isPtoConflict(a));
         // Find who's off
         const offEmployees = employees.filter(emp => timeOffIndex.get(emp.id)?.has(date));
 
@@ -1293,10 +1356,36 @@ export default function MonthGrid() {
                             <span className="font-bold shrink-0 mt-0.5">{
                               issue.severity === 'critical' ? '!' : issue.severity === 'warn' ? '~' : '\u2139'
                             }</span>
-                            <div>
-                              <div className="font-medium">{issue.message}</div>
-                              {issue.station && <div className="text-xs mt-0.5">Station: {issue.station}</div>}
-                            </div>
+                            <div className="font-medium">{issue.message}</div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Assigned but on full-day PTO — not coverage */}
+                {conflictAssignments.length > 0 && (
+                  <div>
+                    <h4 className="text-xs font-bold uppercase tracking-wider mb-2" style={{ color: UI_COLORS.critical.fg }}>
+                      On PTO but still scheduled ({conflictAssignments.length}) — not counted
+                    </h4>
+                    <div className="space-y-1">
+                      {conflictAssignments.map(a => {
+                        const emp = employees.find(e => e.id === a.employee_id);
+                        return (
+                          <div key={a.id} className="flex items-center gap-2 px-3 py-1.5 rounded text-sm border" style={{ backgroundColor: UI_COLORS.critical.bg, color: UI_COLORS.critical.fg, borderColor: UI_COLORS.critical.fg }}>
+                            <span className="font-semibold flex-1">{a.employee_name} — PTO · still on {stationCodeOf(a)}</span>
+                            {emp && (
+                              <button
+                                onClick={() => removeAssignment(a, emp)}
+                                disabled={deleteAssignment.isPending}
+                                className="shrink-0 px-2 min-h-[32px] rounded border text-xs font-semibold bg-white hover:bg-red-50 disabled:opacity-50"
+                                style={{ borderColor: UI_COLORS.critical.fg }}
+                              >
+                                Remove assignment
+                              </button>
+                            )}
                           </div>
                         );
                       })}

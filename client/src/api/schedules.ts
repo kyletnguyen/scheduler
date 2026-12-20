@@ -49,6 +49,25 @@ export async function deleteAssignment(id: number): Promise<void> {
   if (!res.ok) throw new Error('Failed to delete assignment');
 }
 
+/**
+ * Delete many assignments (a few requests at a time). An id that is already gone (404)
+ * counts as done. Returns how many were removed; throws on the first other failure.
+ */
+export async function deleteAssignments(ids: number[], concurrency = 6): Promise<number> {
+  let next = 0;
+  let removed = 0;
+  const worker = async () => {
+    while (next < ids.length) {
+      const id = ids[next++];
+      const res = await fetch(`${BASE}/${id}`, { method: 'DELETE' });
+      if (!res.ok && res.status !== 404) throw new Error(`Failed to delete assignment ${id}`);
+      if (res.ok) removed++;
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, ids.length) }, worker));
+  return removed;
+}
+
 export async function updateAssignment(id: number, data: { station_id: number | null }): Promise<ScheduleAssignment> {
   const res = await fetch(`${BASE}/${id}`, {
     method: 'PATCH',
@@ -91,7 +110,16 @@ export async function checkPTOImpact(employee_id: number, dates: string[]): Prom
   return res.json();
 }
 
-export async function generateSchedule(month: string, clear: boolean): Promise<{ generated: number; inserted: number; skipped: number; warnings: string[] }> {
+export interface GenerateResult {
+  generated: number;
+  inserted: number;
+  skipped: number;
+  /** Assignments that already existed and were kept (clear: false). */
+  kept: number;
+  warnings: string[];
+}
+
+export async function generateSchedule(month: string, clear: boolean): Promise<GenerateResult> {
   const res = await fetch(`${BASE}/generate`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

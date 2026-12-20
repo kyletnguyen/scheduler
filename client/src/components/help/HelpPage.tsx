@@ -213,7 +213,13 @@ const SECTIONS: HelpSection[] = [
   { id: 'generating', title: 'Generating a Schedule', tags: 'auto-generate algorithm multi-pass layer pipeline clear confirmation',
     render: () => <>
       <P>On the <B>Schedule</B> page, click <B>Auto-Generate</B>.</P>
-      <Callout type="warn">A confirmation dialog warns that existing assignments for the month will be cleared. Click <B>Generate</B> to proceed.</Callout>
+      <P>The dialog asks what to do with assignments that already exist:</P>
+      <UL items={[
+        <><B>Keep existing assignments, fill gaps only</B> (default) — manual edits and past days stay exactly as they are; the generator plans the rest of the month around them.</>,
+        <><B>Replace from today onward</B> (current month only) — removes assignments dated today or later and regenerates those days; past days are kept.</>,
+        <><B>Replace the whole month</B> — removes every assignment for the month (the dialog shows how many) and starts over.</>,
+      ]} />
+      <Callout type="info">When it finishes, a message tells you how many assignments were kept and how many were added.</Callout>
       <H3>Algorithm Summary</H3>
       <OL items={[
         'Day assignment — assigns employees to shifts based on default shift, hour targets, weekend rules, blocked days, required shifts, and PTO.',
@@ -392,9 +398,13 @@ const SECTIONS: HelpSection[] = [
         <div className="flex items-start gap-2"><span className="shrink-0 px-2 py-0.5 rounded text-[10px] font-bold bg-gray-400 text-white">WARNING</span><span className="text-sm text-gray-600">Staffing tight, employee over/under weekly hours, overstaffed station.</span></div>
         <div className="flex items-start gap-2"><span className="shrink-0 px-2 py-0.5 rounded text-[10px] font-bold bg-blue-500 text-white">SUGGESTION</span><span className="text-sm text-gray-600">Optimization hint — extra CLS that could be moved, MLT without bench station.</span></div>
       </div>
+      <H3>Station cards and the People card</H3>
+      <P>Issues are grouped by station. Warnings about a person rather than a station — scheduled on a day with full-day PTO, an MLT at a bench with no CLS, a blocked day, hours, back-to-back weekends — are in the <B>People</B> card. Every card counts toward the critical total in the banner.</P>
+      <P>A red-outlined <B>PTO</B> cell means the person has full-day PTO but is still scheduled (e.g. <i>PTO · still on C</i>). That assignment does not count as coverage. Click the cell, or <B>Remove assignment</B> in the People card, to take it off the schedule (you can undo).</P>
       <H3>Common Warning Messages</H3>
       <UL items={[
         <><code>"needs X staff but only Y assigned"</code> — station below minimum.</>,
+        <><code>"is scheduled but has full-day PTO"</code> — PTO was approved after the schedule was made. Remove the assignment or deny the PTO.</>,
         <><code>"has no CLS assigned"</code> — require-CLS station has only MLTs.</>,
         <><code>"has partial PTO with no coverage"</code> — no same-role backup found for the second half.</>,
         <><code>"is the ONLY person qualified"</code> — single point of failure. Cross-train another employee.</>,
@@ -415,7 +425,7 @@ const SECTIONS: HelpSection[] = [
         ['Target', 'Weekly hour goal.'],
         ['Week columns', 'Actual hours scheduled per week. Red highlighting when over target.'],
         ['Total', 'Total hours for the month.'],
-        ['Wknd', 'Number of weekend days worked.'],
+        ['Wknd days', 'Number of Saturdays and Sundays worked (days, not weekends). The personal PDF shows the same number as "Weekend days worked".'],
         ['Stations', 'Colored badges showing how many days at each station (e.g., HM: 14, CH: 6). Useful for verifying weight preferences are being respected.'],
       ]} />
     </>,

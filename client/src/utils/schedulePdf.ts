@@ -2,6 +2,7 @@ import { jsPDF } from 'jspdf';
 import { format, getDay, addDays, startOfMonth, endOfMonth, eachDayOfInterval, startOfWeek, endOfWeek } from 'date-fns';
 import type { Employee, ScheduleAssignment, Shift, TimeOffEntry } from '../types';
 import { PALETTE, UI_COLORS, hexToRgb, type StationDisplay, type Swatch } from './stationStyles';
+import { weekendDaysWorked } from './weekends';
 
 /**
  * PDF exports that mirror the hand-made posted paper sheet:
@@ -553,13 +554,8 @@ export function exportPersonalSchedulesPdf(input: ScheduleExportInput): number {
     const mine = input.assignments.filter(a => a.employee_id === emp.id && a.date.startsWith(monthKey));
     const shiftsWorked = mine.length;
     const hours = shiftsWorked * 8;
-    const weekendKeys = new Set<string>();
-    for (const a of mine) {
-      const d = new Date(a.date + 'T00:00:00');
-      const dow = getDay(d);
-      if (dow === 6) weekendKeys.add(format(d, 'yyyy-MM-dd'));
-      if (dow === 0) weekendKeys.add(format(addDays(d, -1), 'yyyy-MM-dd'));
-    }
+    // Same definition as the month view's "Wknd days" column.
+    const weekend = weekendDaysWorked(mine.map(a => a.date));
     const ptoDays = input.timeOff.filter(t => t.employee_id === emp.id && t.date.startsWith(monthKey) && t.off_type === 'full').length;
     const partialDays = input.timeOff.filter(t => t.employee_id === emp.id && t.date.startsWith(monthKey) && t.off_type === 'custom').length;
 
@@ -580,14 +576,20 @@ export function exportPersonalSchedulesPdf(input: ScheduleExportInput): number {
     const summary = [
       `Shifts: ${shiftsWorked}`,
       `Hours: ${hours}`,
-      `Weekends worked: ${weekendKeys.size}`,
+      `Weekend days worked: ${weekend.count}${weekend.count ? ` (${weekend.label})` : ''}`,
       `PTO: ${ptoDays} day${ptoDays === 1 ? '' : 's'}${partialDays ? ` + ${partialDays} partial` : ''}`,
     ].join('     ');
     setFill('#f3f4f6');
     pdf.rect(M, M + 44, W - 2 * M, 22, 'F');
     setText('#111827');
     pdf.setFont('helvetica', 'bold');
-    pdf.setFontSize(10.5);
+    // Shrink a little if a long weekend list would run past the band.
+    let summarySize = 10.5;
+    pdf.setFontSize(summarySize);
+    while (summarySize > 8 && pdf.getTextWidth(summary) > W - 2 * M - 16) {
+      summarySize -= 0.5;
+      pdf.setFontSize(summarySize);
+    }
     pdf.text(summary, M + 8, M + 58.5);
 
     // Calendar grid
