@@ -3,8 +3,7 @@ import { Link } from 'react-router-dom';
 import toast from 'react-hot-toast';
 import { useSaveSetting, useSettings } from '../../hooks/usePolicy';
 import { isNotFound } from '../../api/http';
-import { POLICY_CHOICES, HOLIDAY_CONSEQUENCE, normaliseHolidays, type PolicyOption } from '../../utils/policy';
-import { violationDate } from '../../utils/rulesChecklist';
+import { POLICY_CHOICES, HOLIDAY_CONSEQUENCE, HOLIDAY_TOKENS, holidayLabel, normaliseHolidays, toHolidayValue, type PolicyOption } from '../../utils/policy';
 import type { PolicyKey, PolicySettings } from '../../types';
 import { btnSecondary, card, h2, input, muted, seg, segGroup, warnBox } from '../layout/styles';
 
@@ -88,11 +87,11 @@ export default function PolicySettingsPanel({ month }: { month: string }) {
           {holidays.length === 0 && <li className={`text-sm ${muted}`}>No holidays set.</li>}
           {holidays.map(d => (
             <li key={d} className="inline-flex items-center gap-1 pl-3 rounded-full border border-[#e3e6ea] bg-[#f6f7f9]">
-              <span className="text-sm font-semibold">✱ {violationDate(d)}, {d.slice(0, 4)}</span>
+              <span className="text-sm font-semibold">✱ {holidayLabel(d)}</span>
               <button
                 type="button"
                 className="min-h-[44px] min-w-[44px] rounded-full text-[#4a525d] hover:text-[#b42318]"
-                aria-label={`Remove holiday ${d}`}
+                aria-label={`Remove holiday ${holidayLabel(d)}`}
                 disabled={save.isPending}
                 onClick={() => put('holidays', holidays.filter(x => x !== d))}
               >
@@ -105,16 +104,21 @@ export default function PolicySettingsPanel({ month }: { month: string }) {
           className="flex flex-wrap items-end gap-2"
           onSubmit={e => {
             e.preventDefault();
-            if (!newHoliday) return;
-            put('holidays', normaliseHolidays([...holidays, newHoliday]));
+            const v = toHolidayValue(newHoliday);
+            if (!v) return;
+            put('holidays', normaliseHolidays([...holidays, v]));
             setNewHoliday('');
           }}
         >
           <label className="flex flex-col gap-1.5 text-[13px] font-semibold">
-            Add a holiday
+            Add a fixed-date holiday (repeats every year)
             <input type="date" className={input} value={newHoliday} onChange={e => setNewHoliday(e.target.value)} />
           </label>
           <button type="submit" className={btnSecondary} disabled={!newHoliday || save.isPending}>Add holiday</button>
+          {HOLIDAY_TOKENS.filter(t => !holidays.includes(t.token)).map(t => (
+            <button key={t.token} type="button" className={btnSecondary} disabled={save.isPending}
+              onClick={() => put('holidays', normaliseHolidays([...holidays, t.token]))}>Add {t.label.split(' (')[0]}</button>
+          ))}
         </form>
       </div>
     </section>

@@ -186,7 +186,7 @@ export function buildDayBoard(input: DayBoardInput): DayBoard {
       const time = p.assignment.start_time && p.assignment.end_time ? `${hm(p.assignment.start_time)}–${hm(p.assignment.end_time)}` : '';
       if (p.activity === 'TRN') bits.push('training · not counted');
       if (p.activity === 'ORN') bits.push('orientation · not counted');
-      if (p.role === 'mlt' && !isAdmin) {
+      if (p.role === 'mlt' && !isAdmin && station.any_role !== 1) {
         p.pairedWith = leads;
         bits.push(leads.length ? `paired with ${leads.join(' & ')}` : 'no CLS at this station');
       }
@@ -224,6 +224,11 @@ export function buildDayBoard(input: DayBoardInput): DayBoard {
         status = met ? 'met' : `short ${need.cls - have.cls} CLS`;
         if (mltNoLead) issues.push(`${people.filter(p => p.role === 'mlt').map(p => p.employee.name).join(', ')} (MLT) has no CLS at ${station.name}`);
       }
+    } else if (n.anyRole) {
+      // any_role station (e.g. Point of Care): one person of either role; an MLT alone is fine
+      requirement = n.total === 0 ? 'No minimum this shift' : `Needs ${n.breakdown}`;
+      met = counting.length >= n.total;
+      status = met ? 'met' : `short ${n.total - counting.length} ${n.total - counting.length === 1 ? 'person' : 'people'}`;
     } else {
       requirement = n.total === 0
         ? 'No minimum this shift'

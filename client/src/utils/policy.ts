@@ -51,9 +51,44 @@ export function optionFor<K extends keyof PolicySettings>(choice: PolicyChoice<K
   return choice.options.find(o => o.value === value);
 }
 
-/** Holidays the lab marks, sorted, de-duplicated, valid yyyy-MM-dd only. */
+// ─── Holidays ───
+// Stored as 'MM-DD' (every year) or a floating-holiday token.
+
+export const HOLIDAY_TOKENS = [
+  { token: 'memorial', label: 'Memorial Day (last Monday in May)' },
+  { token: 'labor', label: 'Labor Day (first Monday in September)' },
+  { token: 'thanksgiving', label: 'Thanksgiving (fourth Thursday in November)' },
+] as const;
+
+const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const isMmdd = (s: string) => /^(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(s);
+const isToken = (s: string) => HOLIDAY_TOKENS.some(t => t.token === s);
+
+/** A date picked in the form ('2026-12-25') or typed as MM-DD → 'MM-DD'; null if not a date. */
+export function toHolidayValue(input: string): string | null {
+  const v = input.trim().toLowerCase();
+  if (isToken(v) || isMmdd(v)) return v;
+  const m = v.match(/^\d{4}-(\d{2}-\d{2})$/);
+  return m && isMmdd(m[1]) ? m[1] : null;
+}
+
+/** Valid holidays, de-duplicated: fixed dates in calendar order, then the floating ones. */
 export function normaliseHolidays(list: string[]): string[] {
-  return [...new Set(list.map(s => s.trim()).filter(s => /^\d{4}-\d{2}-\d{2}$/.test(s)))].sort();
+  const vals = [...new Set(list.map(toHolidayValue).filter((v): v is string => !!v))];
+  const fixed = vals.filter(isMmdd).sort();
+  const floating = HOLIDAY_TOKENS.map(t => t.token as string).filter(t => vals.includes(t));
+  return [...fixed, ...floating];
+}
+
+/** '12-25' → 'Dec 25 (every year)', 'labor' → 'Labor Day (first Monday in September)'. */
+export function holidayLabel(value: string): string {
+  const t = HOLIDAY_TOKENS.find(x => x.token === value);
+  if (t) return t.label;
+  if (isMmdd(value)) {
+    const [m, d] = value.split('-').map(Number);
+    return `${MON[m - 1]} ${d} (every year)`;
+  }
+  return value;
 }
 
 export const HOLIDAY_CONSEQUENCE =

@@ -465,3 +465,71 @@ describe('PDF data builder', () => {
     assert.equal(s.shifts, rows.filter(a => a.employee_id === angie.id).length);
   });
 });
+
+// ─── v2.2 station roles, policy values, coverage ───
+
+describe('any-role stations (Point of Care) and policy helpers', () => {
+  let sn: typeof import('../../client/src/utils/stationNeeds.js');
+  let pol: typeof import('../../client/src/utils/policy.js');
+  let cov: typeof import('../../client/src/utils/stationCoverage.js');
+  before(async () => {
+    sn = await import('../../client/src/utils/stationNeeds.js');
+    pol = await import('../../client/src/utils/policy.js');
+    cov = await import('../../client/src/utils/stationCoverage.js');
+  });
+  const poc = () => {
+    const row = h.db.prepare("SELECT * FROM stations WHERE abbr = 'POC'").get() as any;
+    assert.ok(row, 'migration 006 adds Point of Care');
+    return row;
+  };
+
+  it('stationNeeds shows Point of Care as "1 person (CLS or MLT)" with no MLT slot', () => {
+    const p = poc();
+    assert.equal(p.is_active, 0);
+    assert.equal(p.any_role, 1);
+    const n = sn.stationNeeds(p, 'am');
+    assert.deepEqual(n, { cls: 0, mlt: 0, total: 1, anyRole: true, breakdown: '1 person (CLS or MLT)', label: '1 person (CLS or MLT)' });
+    assert.equal(sn.mltSlots(p), 0);
+    assert.equal(sn.stationNeeds({ ...p, min_staff_am: 2 }, 'am').label, '2 people (CLS or MLT)');
+    // Other stations are unchanged
+    const micro = ctx.stations.find(s => s.name === 'Microbiology')!;
+    assert.equal(sn.stationNeeds(micro, 'am').label, '3 (2 CLS + 1 MLT)');
+    assert.equal(sn.stationNeeds(micro, 'am').anyRole, false);
+  });
+
+  it('the day board counts an MLT alone at an any-role station as covered', () => {
+    const p = { ...poc(), is_active: 1 };
+    const nancy = empNamed('Nancy');
+    const date = apiAssignments().find(a => a.employee_id === nancy.id && a.shift_name === 'AM' && dow(a.date) >= 1 && dow(a.date) <= 5)!.date;
+    const rows = apiAssignments().map(a => (a.employee_id === nancy.id && a.date === date ? { ...a, station_id: p.id, station_name: p.name } : a));
+    const emps = apiEmployees().map(e => (e.id === nancy.id ? { ...e, stations: [...e.stations, { id: p.id, name: p.name, abbr: 'POC', weight: 50, priority: 9 }] } : e));
+    const board = db.buildDayBoard({ date, shift: 'AM', employees: emps, stations: [...ctx.stations.map(s => ({ ...s, is_active: 1 })), p], assignments: rows, timeOff: ctx.timeOff });
+    const col = board.columns.find(c => c.station.id === p.id)!;
+    assert.equal(col.people.length, 1);
+    assert.equal(col.people[0].role, 'mlt');
+    assert.equal(col.requirement, 'Needs 1 person (CLS or MLT)');
+    assert.equal(col.met, true);
+    assert.deepEqual(col.issues, []);
+    assert.doesNotMatch(col.people[0].sub, /no CLS/);
+  });
+
+  it('holidays use the server format: MM-DD or a floating-holiday token', () => {
+    assert.equal(pol.toHolidayValue('2026-12-25'), '12-25');
+    assert.equal(pol.toHolidayValue('Labor'), 'labor');
+    assert.equal(pol.toHolidayValue('13-01'), null);
+    assert.deepEqual(pol.normaliseHolidays(['thanksgiving', '12-25', '2027-01-01', '12-25', 'memorial', 'bogus']), ['01-01', '12-25', 'memorial', 'thanksgiving']);
+    assert.equal(pol.holidayLabel('07-04'), 'Jul 4 (every year)');
+    assert.equal(pol.holidayLabel('memorial'), 'Memorial Day (last Monday in May)');
+    assert.equal(rc.policyValueText(['01-01', 'labor']), '01-01, labor');
+    assert.equal(rc.policyValueText('not_allowed'), 'not allowed');
+  });
+
+  it('who can cover each station on AM follows the placement rules', () => {
+    const rows = cov.stationCoverage(ctx.stations as any, apiEmployees() as any, 'am');
+    const bb = rows.find(r => r.stationId === ctx.stations.find(s => s.name === 'Blood Bank')!.id)!;
+    assert.deepEqual(bb.mlt, [], 'Blood Bank is CLS only');
+    assert.ok(bb.cls.length + bb.supervisors.length > 0);
+    const all = new Set(rows.flatMap(r => [...r.cls, ...r.supervisors, ...r.mlt]));
+    for (const n of all) assert.ok(['am', 'floater'].includes(ctx.employees.find(e => e.name === n)!.default_shift), `${n} works AM`);
+  });
+});

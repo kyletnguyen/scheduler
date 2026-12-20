@@ -162,7 +162,8 @@ export interface SchedulingRule {
   description: string;
   enforcedBy: RuleEnforcement[];
   policyKey?: string;
-  policyValue?: string;
+  /** The setting's current value (holidays: a list). */
+  policyValue?: string | string[];
   tests: string[];
   status: RuleStatus;
   violations: RuleViolation[];

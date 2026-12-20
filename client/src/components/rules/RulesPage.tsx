@@ -5,7 +5,7 @@ import toast from 'react-hot-toast';
 import { useRules } from '../../hooks/usePolicy';
 import { isNotFound } from '../../api/http';
 import {
-  CONFIRMED_STORAGE_KEY, ENFORCEMENT_HINT, ENFORCEMENT_LABEL, checklistText, groupRules, monthTitle, parseConfirmed,
+  CONFIRMED_STORAGE_KEY, ENFORCEMENT_HINT, policyValueText, ENFORCEMENT_LABEL, checklistText, groupRules, monthTitle, parseConfirmed,
   rulesSummary, serializeConfirmed, statusText, toggleConfirmed, violationDate, violationHref,
 } from '../../utils/rulesChecklist';
 import type { SchedulingRule } from '../../types';
@@ -43,7 +43,7 @@ function RuleRow({ rule, month, confirmed, onToggle }: { rule: SchedulingRule; m
             ))}
             {rule.policyKey && (
               <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-[#eef2fd] text-[#163aa3]">
-                Policy{rule.policyValue ? `: ${rule.policyValue.replace(/_/g, ' ')}` : ''}
+                Policy{policyValueText(rule.policyValue) ? `: ${policyValueText(rule.policyValue)}` : ''}
               </span>
             )}
           </div>

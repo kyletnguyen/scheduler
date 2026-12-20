@@ -51,6 +51,12 @@ export const ENFORCEMENT_HINT: Record<RuleEnforcement, string> = {
   'warning': 'Breaking it shows up in the month view’s warnings.',
 };
 
+/** A policy value as text: lists joined with commas, underscores as spaces. */
+export function policyValueText(v: string | string[] | undefined | null): string {
+  if (v == null) return '';
+  return (Array.isArray(v) ? v.join(', ') : String(v)).replace(/_/g, ' ');
+}
+
 export function violationCount(r: SchedulingRule): number {
   return r.status === 'violated' ? Math.max(1, r.violations.length) : 0;
 }
@@ -150,7 +156,7 @@ export function checklistText(data: RulesResponse, confirmed: ReadonlySet<string
       lines.push(`[${confirmed.has(r.id) ? 'x' : ' '}] ${r.title} — ${statusText(r)}`);
       const meta: string[] = [];
       if (r.enforcedBy.length) meta.push(`Enforced by: ${r.enforcedBy.map(e => ENFORCEMENT_LABEL[e] ?? e).join(', ')}`);
-      if (r.policyKey) meta.push(`Policy: ${r.policyKey}${r.policyValue ? ` = ${r.policyValue}` : ''}`);
+      if (r.policyKey) meta.push(`Policy: ${r.policyKey}${policyValueText(r.policyValue) ? ` = ${policyValueText(r.policyValue)}` : ''}`);
       meta.push(`Verified by ${r.tests.length} test${r.tests.length === 1 ? '' : 's'}`);
       lines.push(`    ${meta.join(' · ')}`);
       for (const v of r.violations) lines.push(`    - ${violationLine(v)}`);
