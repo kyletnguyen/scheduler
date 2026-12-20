@@ -124,6 +124,62 @@ describe('policies change the generated schedule', () => {
     assert.equal(rule.status, 'holds');
   });
 
+  it('warnings and the month view band follow the policy for a lone weekend MLT at Hema/Chem', async () => {
+    const month = '2026-03';
+    await api('POST', '/api/schedule/generate', { month, clear: true });
+    // Find a weekend Hema/Chem station with an MLT and a CLS, then move the CLS to the Admin desk
+    const am = savedAM(month);
+    let target: { date: string; station: string; mlt: string } | undefined;
+    for (const d of monthDates(month).filter(isWeekend)) {
+      for (const station of ['Hematology/UA', 'Chemistry']) {
+        const here = am.filter(a => a.date === d && a.station === station);
+        const mlt = here.find(a => a.role === 'mlt');
+        if (!mlt || !here.some(a => a.role !== 'mlt')) continue;
+        const admin = h.db.prepare("SELECT id FROM stations WHERE name = 'Admin'").get() as { id: number };
+        for (const c of here.filter(a => a.role !== 'mlt'))
+          h.db.prepare('UPDATE schedule_assignments SET station_id = ? WHERE employee_id = ? AND date = ?').run(admin.id, c.employee_id, d);
+        target = { date: d, station, mlt: mlt.name };
+        break;
+      }
+      if (target) break;
+    }
+    if (!target) {
+      // No weekend MLT at Hema/Chem this month: build one from a weekend CLS row
+      const row = am.find(a => isWeekend(a.date) && a.station === 'Hematology/UA')!;
+      assert.ok(row, 'expected a weekend Hematology/UA assignment to work with');
+      const gaby = h.db.prepare("SELECT id FROM employees WHERE name = 'Gaby'").get() as { id: number };
+      h.db.prepare('DELETE FROM schedule_assignments WHERE employee_id = ? AND date = ?').run(gaby.id, row.date);
+      h.db.prepare('UPDATE schedule_assignments SET employee_id = ? WHERE employee_id = ? AND date = ?').run(gaby.id, row.employee_id, row.date);
+      target = { date: row.date, station: 'Hematology/UA', mlt: 'Gaby' };
+    }
+    const mentions = (ws: string[]) => ws.filter(w => w.includes(target!.date) && w.includes(target!.station) && /no CLS/.test(w));
+
+    // Default ("allowed"): no warning about it
+    const allowed: string[] = (await api('GET', `/api/schedule/warnings?month=${month}`)).json.warnings;
+    assert.deepEqual(mentions(allowed), [], `allowed policy should not warn: ${mentions(allowed).join(' | ')}`);
+
+    // The month view band agrees
+    const CV = await import('../../client/src/utils/coverage.js');
+    const stations = h.db.prepare('SELECT * FROM stations').all() as any[];
+    const people = h.db.prepare('SELECT * FROM employees WHERE is_active = 1').all() as any[];
+    const rows = h.db.prepare(`SELECT sa.*, s.name AS shift_name FROM schedule_assignments sa JOIN shifts s ON s.id = sa.shift_id WHERE sa.date = ?`).all(target.date) as any[];
+    const stId = stations.find(s => s.name === target!.station).id;
+    const cell = (policy: 'allowed' | 'not_allowed') => CV.coverageBand({ dates: [target!.date], stations, assignments: rows, people, timeOff: [], shift: 'am', mltAloneWeekend: policy })
+      .find((r: any) => r.station.id === stId)!.cells[0];
+    assert.equal(cell('allowed').mltAlone, false);
+    assert.equal(cell('not_allowed').mltAlone, true);
+
+    // "not_allowed": CRITICAL warning naming the MLT
+    assert.equal((await put('mlt_alone_weekend_hema_chem', 'not_allowed')).status, 200);
+    try {
+      const strict: string[] = (await api('GET', `/api/schedule/warnings?month=${month}`)).json.warnings;
+      assert.ok(mentions(strict).some(w => w.startsWith('CRITICAL') && w.includes(`${target!.mlt} (MLT)`)),
+        `expected a CRITICAL lone-MLT warning for ${target.mlt} at ${target.station} on ${target.date}`);
+    } finally {
+      await put('mlt_alone_weekend_hema_chem', 'allowed');
+    }
+  });
+
   it('supervisor_weekend_rotation=once_per_month: no supervisor works two weekends in a month', async () => {
     assert.equal((await put('supervisor_weekend_rotation', 'once_per_month')).status, 200);
     let uncovered = 0;

@@ -259,7 +259,7 @@ describe('generate: draft preview (dryRun) and from', () => {
     await generate({ month: MONTH, clear: true });
     const from = `${MONTH}-15`;
     const early = all<{ id: number }>("SELECT id FROM schedule_assignments WHERE date LIKE ? || '%' AND date < ? ORDER BY id", MONTH, from);
-    // A manual edit after `from` is regenerated away; one before it is kept
+    // Manual edits are kept on both sides of `from`; generated rows from `from` on are rebuilt
     const ch = stnId('CH'), hm = stnId('HM');
     const angie = all<{ id: number; date: string; station_id: number }>(
       `SELECT sa.id, sa.date, sa.station_id FROM schedule_assignments sa JOIN employees e ON e.id = sa.employee_id
@@ -268,11 +268,17 @@ describe('generate: draft preview (dryRun) and from', () => {
     await api('PATCH', `/api/schedule/${before.id}`, { station_id: before.station_id === ch ? hm : ch });
     await api('PATCH', `/api/schedule/${afterRow.id}`, { station_id: afterRow.station_id === ch ? hm : ch });
 
+    const lateGenerated = all<{ id: number }>("SELECT id FROM schedule_assignments WHERE date LIKE ? || '%' AND date >= ? AND source = 'generated' AND locked = 0 AND activity = 'work'", MONTH, from);
     const r = await generate({ month: MONTH, from });
-    assert.equal(r.kept, early.length);
+    assert.equal(r.kept, early.length + 1, 'earlier days plus the manual edit after `from`');
     assert.deepEqual(all<{ id: number }>("SELECT id FROM schedule_assignments WHERE date LIKE ? || '%' AND date < ? ORDER BY id", MONTH, from), early);
     assert.equal(one<{ source: string }>('SELECT source FROM schedule_assignments WHERE id = ?', before.id).source, 'manual');
-    assert.equal(one('SELECT id FROM schedule_assignments WHERE id = ?', afterRow.id), undefined, 'rows from `from` on are regenerated');
+    const keptAfter = one<{ station_id: number; source: string }>('SELECT station_id, source FROM schedule_assignments WHERE id = ?', afterRow.id);
+    assert.ok(keptAfter, 'a manual edit after `from` is kept');
+    assert.equal(keptAfter.source, 'manual');
+    assert.equal(keptAfter.station_id, afterRow.station_id === ch ? hm : ch, 'and keeps its edited station');
+    for (const g of lateGenerated)
+      assert.equal(one('SELECT id FROM schedule_assignments WHERE id = ?', g.id), undefined, `generated row ${g.id} from \`from\` on is regenerated`);
     for (const d of monthDates(MONTH).filter(d => d >= from))
       assert.ok(one('SELECT id FROM schedule_assignments WHERE date = ? AND shift_id = ?', d, amShift()), `no AM on ${d}`);
 

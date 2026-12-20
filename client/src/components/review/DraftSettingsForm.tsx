@@ -13,8 +13,8 @@ interface Props {
 
 const OPTIONS: { value: DraftMode; title: string; detail: string }[] = [
   { value: 'keep', title: 'Keep the schedule, fill gaps only', detail: 'Every existing assignment stays; only empty days are planned.' },
-  { value: 'from', title: 'Replace from a date', detail: 'Days before the date stay as they are; from the date on, the month is rebuilt.' },
-  { value: 'all', title: 'Replace the whole month', detail: 'Every day is rebuilt, manual edits included.' },
+  { value: 'from', title: 'Replace from a date', detail: 'Days before the date and your manual edits stay; from the date on, the rest is rebuilt.' },
+  { value: 'all', title: 'Replace the whole month', detail: 'Every day is rebuilt, manual edits included (locked cells stay).' },
 ];
 
 /** Draft settings: what to keep, and Rebuild. Locked cells and leave are always kept. */
@@ -64,7 +64,7 @@ export default function DraftSettingsForm({ form, monthStart, monthEnd, dirty, b
           <input type="checkbox" checked readOnly disabled className="w-[22px] h-[22px]" /> Locked cells
         </label>
         <label className="flex gap-2.5 items-center min-h-[44px] text-[14px] text-gray-800">
-          <input type="checkbox" checked={form.mode === 'keep'} readOnly disabled className="w-[22px] h-[22px]" /> Manual edits{form.mode === 'keep' ? '' : form.mode === 'from' ? ' (before the date only)' : ' (replaced)'}
+          <input type="checkbox" checked={form.mode !== 'all'} readOnly disabled className="w-[22px] h-[22px]" /> Manual edits{form.mode === 'all' ? ' (replaced)' : ''}
         </label>
         <label className="flex gap-2.5 items-center min-h-[44px] text-[14px] text-gray-800">
           <input type="checkbox" checked readOnly disabled className="w-[22px] h-[22px]" /> Training and orientation

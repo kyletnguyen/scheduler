@@ -3,7 +3,7 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { format, addMonths, subMonths } from 'date-fns';
 import toast from 'react-hot-toast';
-import { useSchedule, useShifts, useWarnings, useSwapAssignments, useMarkers, usePosts } from '../../hooks/useSchedule';
+import { useSchedule, useShifts, useWarnings, useSwapAssignments, useMarkers, usePosts, useSettings } from '../../hooks/useSchedule';
 import { useEmployees } from '../../hooks/useEmployees';
 import { useTimeOff } from '../../hooks/useTimeOff';
 import { useStations, useUpdateStation } from '../../hooks/useStations';
@@ -60,6 +60,8 @@ export default function MonthGrid() {
   const { data: warnings = [] } = useWarnings(month);
   const { data: stationsData = [] } = useStations();
   const { data: markers = [] } = useMarkers(month);
+  const { data: settingsData } = useSettings();
+  const mltAloneWeekend = settingsData?.settings.mlt_alone_weekend_hema_chem;
   const { data: posts, isFetched: postsLoaded } = usePosts(month);
   const updateStation = useUpdateStation();
   const swapAssignments = useSwapAssignments(month);
@@ -111,8 +113,8 @@ export default function MonthGrid() {
 
   const slots = useMemo(() => markerSlots(dates, markers), [dates, markers]);
   const coverage = useMemo(() => coverageBand({
-    dates, stations: stationsData, assignments, people: employees, timeOff, shift: bandShift, shiftId: bandShiftRow?.id,
-  }), [dates, stationsData, assignments, employees, timeOff, bandShift, bandShiftRow]);
+    dates, stations: stationsData, assignments, people: employees, timeOff, shift: bandShift, shiftId: bandShiftRow?.id, mltAloneWeekend,
+  }), [dates, stationsData, assignments, employees, timeOff, bandShift, bandShiftRow, mltAloneWeekend]);
 
   const assignmentIndex = useMemo(() => new Map(assignments.map(a => [`${a.employee_id}|${a.date}`, a])), [assignments]);
   const timeOffIndex = useMemo(() => new Map(timeOff.map(t => [`${t.employee_id}|${t.date}`, t])), [timeOff]);

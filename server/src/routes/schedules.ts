@@ -246,7 +246,8 @@ router.get('/warnings', (req, res) => {
 //
 // What is kept (never touched) and what is regenerated:
 //   - locked rows and training/orientation rows are always kept;
-//   - from: 'YYYY-MM-DD' — rows dated >= from are discarded and regenerated, earlier ones kept;
+//   - from: 'YYYY-MM-DD' — generated rows dated >= from are discarded and regenerated; earlier
+//     rows and manual edits (source='manual') are kept;
 //   - clear: true (no from) — every other row of the month is discarded;
 //   - neither — everything already scheduled (incl. manual edits) is kept and the rest of
 //     the month is planned around it.
@@ -277,7 +278,9 @@ router.post('/generate', (req, res) => {
      FROM schedule_assignments WHERE date LIKE ? || '%' ORDER BY date, employee_id`
   ).all(month) as Row[];
   const alwaysKept = (r: Row) => r.locked === 1 || r.activity !== 'work';
-  const keep = existing.filter(r => alwaysKept(r) || (from ? r.date < from : !clear));
+  // "Replace from a date" regenerates only generated rows on/after that date: manual edits stay.
+  // "Replace all" (clear) discards everything except locked and training/orientation rows.
+  const keep = existing.filter(r => alwaysKept(r) || (from ? (r.date < from || r.source === 'manual') : !clear));
   const keepIds = new Set(keep.map(r => r.id));
   const discard = existing.filter(r => !keepIds.has(r.id));
   const keptKeys = new Set(keep.map(a => `${a.employee_id}|${a.date}`));

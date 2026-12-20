@@ -111,6 +111,11 @@ export interface CoverageInput {
   shift: string;
   /** Matches assignments by id when given, else by shift_name. */
   shiftId?: number;
+  /**
+   * Lab policy mlt_alone_weekend_hema_chem. When 'allowed' (the default, like the server),
+   * an MLT alone at a weekday-only station (Hema/Chem) on a weekend is not flagged.
+   */
+  mltAloneWeekend?: 'allowed' | 'not_allowed';
 }
 
 /** Does this assignment count as coverage? (works the shift, not on full-day leave, not training) */
@@ -149,7 +154,8 @@ export function coverageBand(inp: CoverageInput): CoverageRow[] {
       return {
         date, station_id: station.id, have: here.length, need: needs.total, cls, mlt, exempt,
         short: !exempt && here.length < needs.total,
-        mltAlone: here.length > 0 && cls === 0 && mlt > 0 && !isAnyRole(station),
+        mltAlone: here.length > 0 && cls === 0 && mlt > 0 && !isAnyRole(station)
+          && !(exempt && (inp.mltAloneWeekend ?? 'allowed') === 'allowed'),
         people: here.map(a => a.employee_id),
       };
     });

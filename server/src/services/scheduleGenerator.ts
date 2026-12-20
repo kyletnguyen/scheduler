@@ -592,7 +592,8 @@ function computeWarnings(inp: WarningInputs): string[] {
           // on weekend AM at Hema/Chem too when the lab policy doesn't allow a lone MLT there
           const names = mlts.map(a => nameOf(a.employee_id)).join(', ');
           warnings.push(`CRITICAL: ${names} (MLT) is at ${station.name} on ${date} (${shiftLabel}) with no CLS or supervisor at the station`);
-        } else if (station.require_cls === 1 || mlts.length > 0) {
+        } else if ((station.require_cls === 1 || mlts.length > 0) && !(exempt && mlts.length > 0)) {
+          // (A lone MLT at weekend Hema/Chem is allowed by default policy: no warning.)
           const severity = isAM ? 'CRITICAL' : 'INFO';
           warnings.push(`${severity}: ${station.name} has no CLS assigned on ${date} (${shiftLabel})`);
         }
