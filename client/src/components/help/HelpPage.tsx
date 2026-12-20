@@ -415,7 +415,7 @@ const SECTIONS: HelpSection[] = [
         ['Target', 'Weekly hour goal.'],
         ['Week columns', 'Actual hours scheduled per week. Red highlighting when over target.'],
         ['Total', 'Total hours for the month.'],
-        ['Wknd', 'Number of weekend days worked.'],
+        ['Wknd days', 'Number of Saturdays and Sundays worked (days, not weekends). The personal PDF shows the same number as "Weekend days worked".'],
         ['Stations', 'Colored badges showing how many days at each station (e.g., HM: 14, CH: 6). Useful for verifying weight preferences are being respected.'],
       ]} />
     </>,

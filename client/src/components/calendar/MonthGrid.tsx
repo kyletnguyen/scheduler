@@ -10,6 +10,7 @@ import { fetchTimeOff } from '../../api/timeOff';
 import AssignmentModal from './AssignmentModal';
 import AssignmentActionsModal from './AssignmentActionsModal';
 import StationStyleEditor from './StationStyleEditor';
+import { weekendDaysWorked } from '../../utils/weekends';
 import type { Shift, ScheduleAssignment, Employee, Station, TimeOffEntry } from '../../types';
 import {
   buildStationStyleMap, getStationStyle, chipStyle, benchShares, isAdminStation,
@@ -62,6 +63,9 @@ function severityOf(w: string): 'critical' | 'warn' | 'info' | 'suggestion' {
   if (w.startsWith('SUGGESTION:')) return 'suggestion';
   return 'warn';
 }
+
+/** Station mix flag: actual share this many points (or more) away from the target is red. */
+const MIX_FLAG_POINTS = 10;
 
 export default function MonthGrid() {
   const [currentDate, setCurrentDate] = useState(new Date());
@@ -1020,7 +1024,7 @@ export default function MonthGrid() {
               {shiftFilter !== 'all' && <span className="font-medium text-gray-600"> · {SHIFT_NAME[shiftFilter]} staff</span>}
             </h3>
             <span className="text-xs text-gray-600">
-              Stations: actual share of bench days / target from weights (Admin excluded). <span className="font-bold" style={{ color: UI_COLORS.critical.fg }}>Red</span> = more than 10 points off.
+              Stations: actual share of bench days / target from weights (Admin excluded). <span className="font-bold" style={{ color: UI_COLORS.critical.fg }}>Red</span> = {MIX_FLAG_POINTS} or more points off.
             </span>
           </div>
           {(() => {
@@ -1051,15 +1055,15 @@ export default function MonthGrid() {
               <table className="text-[12px] w-full">
                 <thead>
                   <tr className="bg-gray-100 border-b-2 border-gray-300">
-                    <th className="text-left px-4 py-2.5 font-bold text-gray-700 sticky left-0 bg-gray-100 z-10">Employee</th>
-                    <th className="text-center px-3 py-2.5 font-bold text-gray-700">Target</th>
+                    <th className="text-left px-3 py-2.5 font-bold text-gray-700 sticky left-0 bg-gray-100 z-10">Employee</th>
+                    <th className="text-center px-2 py-2.5 font-bold text-gray-700">Target</th>
                     {weeks.map((wk, i) => (
-                      <th key={i} className="text-center px-2 py-2.5 font-bold text-gray-700 whitespace-nowrap">{wk.label}</th>
+                      <th key={i} className="text-center px-1.5 py-2.5 font-bold text-gray-700 whitespace-nowrap">{wk.label}</th>
                     ))}
-                    <th className="text-center px-3 py-2.5 font-bold text-gray-700">Total</th>
-                    <th className="text-center px-3 py-2.5 font-bold text-gray-700">PTO</th>
-                    <th className="text-center px-3 py-2.5 font-bold text-gray-700">Wknd</th>
-                    <th className="text-left px-3 py-2.5 font-bold text-gray-700">Stations <span className="font-normal text-gray-600">(actual / target)</span></th>
+                    <th className="text-center px-2 py-2.5 font-bold text-gray-700">Total</th>
+                    <th className="text-center px-2 py-2.5 font-bold text-gray-700">PTO</th>
+                    <th className="text-center px-2 py-2.5 font-bold text-gray-700 leading-tight" title="Saturdays and Sundays worked this month (days, not weekends)">Wknd days</th>
+                    <th className="text-left px-2 py-2.5 font-bold text-gray-700">Stations <span className="font-normal text-gray-600">(actual / target)</span></th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1068,10 +1072,8 @@ export default function MonthGrid() {
                     const empDates = new Set(empAssignments.map(a => a.date));
                     const totalDays = empDates.size;
                     const target = emp.target_hours_week;
-                    const wkndDays = [...empDates].filter(d => {
-                      const dow = getDay(new Date(d + 'T00:00:00'));
-                      return dow === 0 || dow === 6;
-                    }).length;
+                    // Same helper as the personal PDF's "Weekend days worked"
+                    const wknd = weekendDaysWorked(empDates);
                     const totalHours = totalDays * 8;
                     const empTimeOffDays = days.filter(d => timeOffIndex.get(emp.id)?.has(format(d, 'yyyy-MM-dd'))).length;
 
@@ -1110,22 +1112,22 @@ export default function MonthGrid() {
                           </tr>
                         )}
                         <tr className={`border-b border-gray-100 hover:bg-blue-50/40 transition-colors ${isEven ? 'bg-white' : 'bg-gray-50/60'}`}>
-                          <td className={`sticky left-0 z-10 px-4 py-2 font-semibold text-gray-800 ${isEven ? 'bg-white' : 'bg-gray-50'}`}>
-                            <div className="flex items-center gap-1.5 whitespace-nowrap">
-                              <span>{emp.name}</span>
+                          <td className={`sticky left-0 z-10 px-3 py-2 font-semibold text-gray-800 ${isEven ? 'bg-white' : 'bg-gray-50'}`}>
+                            <div className="flex items-center gap-x-1.5 gap-y-0.5 flex-wrap">
+                              <span className="whitespace-nowrap">{emp.name}</span>
                               <span className="text-xs px-1.5 py-0.5 rounded font-medium bg-gray-100 text-gray-700">{emp.role === 'admin' ? 'SUP' : emp.role.toUpperCase()}</span>
-                              {emp.employment_type === 'per-diem' && <span className="text-xs text-gray-600">per diem</span>}
-                              {emp.employment_type === 'part-time' && <span className="text-xs text-gray-600">part-time</span>}
+                              {emp.employment_type === 'per-diem' && <span className="text-xs text-gray-600 whitespace-nowrap">per diem</span>}
+                              {emp.employment_type === 'part-time' && <span className="text-xs text-gray-600 whitespace-nowrap">part-time</span>}
                             </div>
                           </td>
-                          <td className="text-center px-3 py-2 text-gray-600 font-medium">{target}h</td>
+                          <td className="text-center px-2 py-2 text-gray-600 font-medium">{target}h</td>
                           {weeks.map((wk, i) => {
                             const wkDays = [...wk.dates].filter(d => empDates.has(d)).length;
                             const wkHours = wkDays * 8;
                             const over = wkHours > target;
                             const under = wkHours < target && wk.dates.size >= 5;
                             return (
-                              <td key={i} className="text-center px-2 py-2">
+                              <td key={i} className="text-center px-1.5 py-2">
                                 <span
                                   className={`font-semibold ${over || under ? 'px-1.5 py-0.5 rounded' : 'text-gray-700'}`}
                                   style={over ? { backgroundColor: UI_COLORS.critical.bg, color: UI_COLORS.critical.fg } : under ? { backgroundColor: UI_COLORS.warning.bg, color: UI_COLORS.warning.fg } : undefined}
@@ -1136,22 +1138,23 @@ export default function MonthGrid() {
                               </td>
                             );
                           })}
-                          <td className="text-center px-3 py-2">
+                          <td className="text-center px-2 py-2">
                             <span className="font-bold text-gray-800 bg-gray-100 px-2 py-0.5 rounded">{totalHours}h</span>
                           </td>
-                          <td className="text-center px-3 py-2">
+                          <td className="text-center px-2 py-2">
                             <span className={empTimeOffDays > 0 ? 'font-bold text-gray-900' : 'text-gray-500'}>{empTimeOffDays}</span>
                           </td>
-                          <td className="text-center px-3 py-2">
-                            <span className={wkndDays > 0 ? 'font-semibold text-gray-900' : 'text-gray-500'}>{wkndDays}</span>
+                          <td className="text-center px-2 py-2" title={wknd.count > 0 ? `Weekend days worked: ${wknd.label}` : 'No weekend days'}>
+                            <span className={wknd.count > 0 ? 'font-semibold text-gray-900' : 'text-gray-500'}>{wknd.count}</span>
                           </td>
-                          <td className="px-3 py-2 min-w-[300px]">
+                          {/* Chips wrap — no fixed min width, so the table fits at 1280px */}
+                          <td className="px-2 py-2 min-w-[170px]">
                             <div className="flex flex-wrap gap-1">
                               {stationRows.map(r => {
                                 const sd = getStationDisplay(r.name);
                                 const actualPct = Math.round(r.actual * 100);
                                 const targetPct = Math.round(r.target * 100);
-                                const off = hasTarget && benchDays > 0 && Math.abs(actualPct - targetPct) > 10;
+                                const off = hasTarget && benchDays > 0 && Math.abs(actualPct - targetPct) >= MIX_FLAG_POINTS;
                                 return (
                                   <span
                                     key={r.name}
@@ -1159,7 +1162,7 @@ export default function MonthGrid() {
                                     style={off
                                       ? { backgroundColor: UI_COLORS.critical.bg, color: UI_COLORS.critical.fg, ['--tw-ring-color' as string]: UI_COLORS.critical.fg }
                                       : { backgroundColor: sd.bg, color: sd.fg }}
-                                    title={`${r.name}: ${r.count} of ${benchDays} bench day${benchDays !== 1 ? 's' : ''} (${actualPct}%)${hasTarget ? `; target ${targetPct}% from weights` : '; no station weights set'}${off ? ' — more than 10 points off' : ''}`}
+                                    title={`${r.name}: ${r.count} of ${benchDays} bench day${benchDays !== 1 ? 's' : ''} (${actualPct}%)${hasTarget ? `; target ${targetPct}% from weights` : '; no station weights set'}${off ? ` — ${MIX_FLAG_POINTS} or more points off` : ''}`}
                                   >
                                     {sd.code} {actualPct}%{hasTarget ? ` / ${targetPct}%` : ''}
                                   </span>
