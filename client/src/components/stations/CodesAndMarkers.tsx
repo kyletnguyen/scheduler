@@ -121,6 +121,9 @@ export default function CodesAndMarkers({ month, setMonth }: { month: string; se
               <span>Flag days: {flags.length ? flags.map(f => `${violationDate(f.date)}${f.label ? ` (${f.label})` : ''}`).join(', ') : 'none'}</span></div>
             <div className="flex gap-2.5 items-center"><span className="min-w-[60px] text-center font-bold text-[#1d2a7a]" aria-hidden>✱</span>
               <span>Holidays: {holidays.length ? holidays.map(f => `${violationDate(f.date)}${f.label ? ` (${f.label})` : ''}`).join(', ') : 'none'}</span></div>
+            {list.some(m => (m as DayMarker & { synthesized?: boolean }).synthesized) && (
+              <p className={`m-0 text-[13px] ${muted}`}>These are the defaults from the policy settings. Saving the markers keeps them for this month even if the policy changes.</p>
+            )}
             <button type="button" className={`${btnSecondary} self-start mt-1`} onClick={() => setEditing(true)}>Edit markers</button>
           </div>
         )}
