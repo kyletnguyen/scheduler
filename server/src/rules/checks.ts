@@ -434,7 +434,11 @@ export const checks = {
     return out;
   },
 
-  /** Supervisors sit at the Admin desk unless a bench station needs them to meet its minimum. */
+  /**
+   * Supervisors sit at the Admin desk unless a bench station needs them: it would be below
+   * its nominal minimum without them (on weekends Hema/Chem count too — staff is thin and the
+   * supervisor helps at the bench), or they are the CLS-role person pairing an MLT.
+   */
   supervisorsAtDesk: (r: RuleCheckCtx): RuleViolation[] => {
     const { role, name, bench, fullOff } = helpers(r);
     const out: RuleViolation[] = [];
@@ -450,16 +454,14 @@ export const checks = {
       if (shift !== 'am') continue;
       const date = k.split('|')[0];
       // A supervisor is "needed" unless every bench station would still meet its minimum without them
-      const short = (without: number) => bench.some(st => {
-        if (isWeekend(date) && isHemaOrChem(st)) return false;
-        return g.filter(a => a.station_id === st.id && a.employee_id !== without).length < minStaff(st, shift);
-      });
+      const short = (without: number) => bench.some(st =>
+        g.filter(a => a.station_id === st.id && a.employee_id !== without).length < minStaff(st, shift));
       for (const a of g) {
         if (role(a.employee_id) !== 'admin' || a.station_id == null || a.station_id === r.ctx.adminStationId) continue;
         const st = bench.find(s => s.id === a.station_id);
         if (!st) continue;
         const without = g.filter(x => x.station_id === st.id && x.employee_id !== a.employee_id);
-        const stationShortWithout = !(isWeekend(date) && isHemaOrChem(st)) && without.length < minStaff(st, shift);
+        const stationShortWithout = without.length < minStaff(st, shift);
         // Also needed when they are the only CLS-role person pairing an MLT there
         const pairs = without.some(x => role(x.employee_id) === 'mlt') && !without.some(x => role(x.employee_id) !== 'mlt');
         if (!stationShortWithout && !pairs && !short(a.employee_id))

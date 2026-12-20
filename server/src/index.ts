@@ -13,6 +13,7 @@ import timeOffRouter from './routes/timeOff.js';
 import stationsRouter from './routes/stations.js';
 import postsRouter, { markersRouter } from './routes/posts.js';
 import settingsRouter from './routes/settings.js';
+import rulesRouter from './routes/rules.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -54,6 +55,7 @@ app.use('/api/stations', stationsRouter);
 app.use('/api/posts', postsRouter);
 app.use('/api/markers', markersRouter);
 app.use('/api/settings', settingsRouter);
+app.use('/api/rules', rulesRouter);
 
 // Reset DB from seed file — uses SQLite backup so the connection stays alive
 app.post('/api/reset-seed', (_req, res) => {
