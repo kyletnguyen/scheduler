@@ -578,3 +578,11 @@ describe('coverage: any_role stations and leave types', () => {
     assert.ok(keys.has('1-2026-12-08'));
   });
 });
+
+describe('mix vs target while data is still loading', () => {
+  it('does not throw when assignments arrive before the station list', () => {
+    const r = MX.mixVsTarget({ id: 1, role: 'cls', stations: [] }, [{ employee_id: 1, station_id: 2 }, { employee_id: 1, station_id: 3 }], [], codeOf);
+    assert.equal(r.benchDays, 0);
+    assert.equal(r.text, '');
+  });
+});

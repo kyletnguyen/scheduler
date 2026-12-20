@@ -59,8 +59,9 @@ export function mixVsTarget(
 ): MixResult {
   const stationById = new Map(stations.map(s => [s.id, s]));
   const mine = assignments.filter(a => a.employee_id === person.id && (!a.activity || a.activity === 'work'));
-  const atStation = mine.filter(a => a.station_id != null);
-  const isDesk = (a: MixAssignment) => { const s = stationById.get(a.station_id!); return !!s && isAdmin(s); };
+  // Only stations we know about (the station list may still be loading, or a station is gone)
+  const atStation = mine.filter(a => a.station_id != null && stationById.has(a.station_id));
+  const isDesk = (a: MixAssignment) => isAdmin(stationById.get(a.station_id!)!);
   const bench = atStation.filter(a => !isDesk(a));
   const deskDays = atStation.length - bench.length;
   const workedDays = mine.length;
