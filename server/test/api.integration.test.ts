@@ -200,6 +200,23 @@ describe('schedule API: generate and warnings', () => {
     assert.ok(w.json.warnings.some((x: string) => x.includes(name) && x.includes(row.date)), `no warning for ${name} on ${row.date}`);
   });
 
+  it('a person on full-day PTO does not count toward station coverage', async () => {
+    // Blood Bank needs exactly 1 CLS on AM; take the only person there on a weekday and give them PTO.
+    await api('POST', '/api/schedule/generate', { month: '2027-03', clear: true });
+    const bb = stnId('BB');
+    const rows = h.db.prepare(
+      `SELECT sa.date, sa.employee_id, COUNT(*) OVER (PARTITION BY sa.date) AS n FROM schedule_assignments sa
+       WHERE sa.date LIKE '2027-03%' AND sa.shift_id = ? AND sa.station_id = ?`).all(amShift(), bb) as { date: string; employee_id: number; n: number }[];
+    const solo = rows.find(r => r.n === 1 && dow(r.date) >= 1 && dow(r.date) <= 5);
+    assert.ok(solo, 'expected a weekday with exactly one person at Blood Bank');
+    const before = await api('GET', '/api/schedule/warnings?month=2027-03');
+    const short = `Blood Bank needs 1 staff but only 0 assigned on ${solo!.date} (AM)`;
+    assert.ok(!before.json.warnings.some((x: string) => x.includes(short)), 'Blood Bank should be covered before the PTO');
+    await api('POST', '/api/time-off', { employee_id: solo!.employee_id, dates: [solo!.date], off_type: 'full' });
+    const after = await api('GET', '/api/schedule/warnings?month=2027-03');
+    assert.ok(after.json.warnings.some((x: string) => x.includes(short)), `expected "${short}"`);
+  });
+
   it('generate without clear keeps manual edits and plans around them', async () => {
     await api('POST', '/api/schedule/generate', { month: '2027-02', clear: true });
     const a = one<{ id: number; employee_id: number }>("SELECT id, employee_id FROM schedule_assignments WHERE date = '2027-02-09' LIMIT 1");

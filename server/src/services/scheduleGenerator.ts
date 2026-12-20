@@ -504,7 +504,8 @@ function computeWarnings(inp: WarningInputs): string[] {
     const weekend = isWeekendDate(date);
 
     for (const station of warnStations) {
-      const here = group.filter(a => a.station_id === station.id);
+      // Someone on full-day PTO is flagged above and does not count toward coverage
+      const here = group.filter(a => a.station_id === station.id && !fullPTO.has(`${a.employee_id}-${a.date}`));
       const minNeeded = getMinStaff(station, shiftName);
       // On weekends, 1 MLT floats between Hema and Chemistry — no per-station requirement there
       const exempt = weekend && isHemaOrChem(station);
@@ -561,7 +562,7 @@ function computeWarnings(inp: WarningInputs): string[] {
       continue;
     }
     for (const group of sortedGroups) {
-      const here = group.filter(a => a.station_id === station.id);
+      const here = group.filter(a => a.station_id === station.id && !fullPTO.has(`${a.employee_id}-${a.date}`));
       if (here.length !== 1) continue;
       const shiftName = shiftLabelOf(group[0].shift_id).toLowerCase();
       if (getMinStaff(station, shiftName) <= 1) continue; // 1 person meets the requirement
