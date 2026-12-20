@@ -345,3 +345,126 @@ describe('Point of Care station', () => {
     assert.ok(!((await api('GET', '/api/stations')).json as any[]).some(s => s.abbr === 'POC'));
   });
 });
+
+describe('generate: draft pins and exclusions', () => {
+  const MONTH = '2027-11';
+  type DryRow = { employee_id: number; shift_id: number; date: string; station_id: number | null; kept: boolean; pinned?: boolean };
+  const dry = async (body: Record<string, unknown>) => {
+    const r = await api('POST', '/api/schedule/generate', { month: MONTH, clear: true, ...body, dryRun: true });
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    return r.json as { assignments: DryRow[]; warnings: string[]; summary: Record<string, number> };
+  };
+  const rowOf = (rows: DryRow[], emp: number, date: string) => rows.find(a => a.employee_id === emp && a.date === date);
+  /** Station-shortage warnings for one AM day ("X needs N … on <date> (AM)"). */
+  const shortOn = (w: string[], date: string) => w.filter(x => x.includes(`on ${date} (AM)`) && /needs \d/.test(x));
+  /** A weekday where this person works a bench station other than `not` in the plain draft. */
+  const workday = (rows: DryRow[], emp: number, not: number) =>
+    rows.find(a => a.employee_id === emp && a.station_id != null && a.station_id !== not && a.shift_id === amShift() && dow(a.date) >= 1 && dow(a.date) <= 5)!;
+
+  before(async () => { await generate({ month: MONTH, clear: true }); });
+
+  it('a pin is kept as given and the rest of the day is re-planned around it', async () => {
+    const base = await dry({});
+    const janelle = empId('Janelle'), bb = stnId('BB');
+    const day = workday(base.assignments, janelle, bb);
+    const left = day.station_id!;
+    const pinned = await dry({ pins: [{ employee_id: janelle, date: day.date, station_id: bb }] });
+    const row = rowOf(pinned.assignments, janelle, day.date)!;
+    assert.equal(row.station_id, bb, 'the pin is kept');
+    assert.equal(row.shift_id, amShift(), 'on her saved / home shift');
+    assert.equal(row.pinned, true);
+    assert.equal(row.kept, false);
+    assert.equal(pinned.assignments.filter(a => a.pinned).length, 1);
+    // The station she left is still staffed that day (someone else was planned there)
+    const others = pinned.assignments.filter(a => a.date === day.date && a.shift_id === amShift() && a.station_id === left && a.employee_id !== janelle);
+    assert.ok(others.length >= 1, 'the station she left is re-staffed');
+    assert.ok(shortOn(pinned.warnings, day.date).length <= shortOn(base.warnings, day.date).length, 'no new shortage that day');
+    // Without pins the draft is unchanged (no pinned flag, same rows as before)
+    for (const a of base.assignments) assert.equal(a.pinned, undefined);
+  });
+
+  it('an exclusion keeps the person off that day and the day is still covered', async () => {
+    const base = await dry({});
+    const angie = empId('Angie');
+    const day = workday(base.assignments, angie, -1);
+    const r = await dry({ exclusions: [{ employee_id: angie, date: day.date }] });
+    assert.equal(rowOf(r.assignments, angie, day.date), undefined, 'Angie is off that day');
+    assert.ok(shortOn(r.warnings, day.date).length <= shortOn(base.warnings, day.date).length, 'no new shortage that day');
+    // An exclusion removes a saved row of that day too (keep mode keeps everything else)
+    const keepMode = await api('POST', '/api/schedule/generate', { month: MONTH, dryRun: true, exclusions: [{ employee_id: angie, date: day.date }] });
+    assert.equal(keepMode.status, 200);
+    assert.equal(rowOf(keepMode.json.assignments, angie, day.date), undefined);
+    assert.equal(keepMode.json.summary.removed >= 1, true);
+  });
+
+  it('dry run then real run with the same pins and exclusions save exactly the preview; pins are manual', async () => {
+    const base = await dry({});
+    const janelle = empId('Janelle'), angie = empId('Angie'), bb = stnId('BB'), hm = stnId('HM'), ch = stnId('CH');
+    const jDay = workday(base.assignments, janelle, bb);
+    const aDays = base.assignments.filter(a => a.employee_id === angie && a.station_id != null && dow(a.date) >= 1 && dow(a.date) <= 5 && a.date !== jDay.date);
+    const aPin = aDays[0], aOff = aDays[3];
+    const body = {
+      pins: [
+        { employee_id: janelle, date: jDay.date, station_id: bb },
+        { employee_id: angie, date: aPin.date, station_id: aPin.station_id === ch ? hm : ch },
+      ],
+      exclusions: [{ employee_id: angie, date: aOff.date }],
+    };
+    for (const mode of [{ clear: true }, {}, { from: `${MONTH}-10` }] as Record<string, unknown>[]) {
+      await generate({ month: MONTH, clear: true });
+      const preview = (await api('POST', '/api/schedule/generate', { month: MONTH, ...mode, ...body, dryRun: true })).json;
+      const real = await generate({ month: MONTH, ...mode, ...body });
+      assert.deepEqual(real.summary, preview.summary, `summary ${JSON.stringify(mode)}`);
+      const sorted = (xs: string[]) => [...xs].sort((a, b) => a.localeCompare(b));
+      assert.deepEqual(sorted(saved(MONTH).map(key)), sorted(preview.assignments.map(key)), `saved month differs from the preview ${JSON.stringify(mode)}`);
+      const src = (emp: number, date: string) => one<{ source: string; station_id: number } | undefined>('SELECT source, station_id FROM schedule_assignments WHERE employee_id = ? AND date = ?', emp, date);
+      assert.equal(src(janelle, jDay.date)?.source, 'manual');
+      assert.equal(src(janelle, jDay.date)?.station_id, bb);
+      assert.equal(src(angie, aPin.date)?.source, 'manual');
+      assert.equal(src(angie, aOff.date), undefined);
+    }
+  });
+
+  it('invalid pins and exclusions are refused with the reason (400) and nothing is written', async () => {
+    await generate({ month: MONTH, clear: true });
+    const before = saved(MONTH);
+    const d = `${MONTH}-09`;
+    const bad = async (body: Record<string, unknown>, re: RegExp) => {
+      for (const dryRun of [true, false]) {
+        const r = await api('POST', '/api/schedule/generate', { month: MONTH, clear: true, dryRun, ...body });
+        assert.equal(r.status, 400, JSON.stringify(body));
+        assert.match(String(r.json.error), re);
+      }
+    };
+    await bad({ pins: [{ employee_id: empId('Niko'), date: d, station_id: stnId('BB') }] }, /CLS-only/); // an MLT listed for Blood Bank
+    await bad({ pins: [{ employee_id: empId('Gaby'), date: d, station_id: stnId('BB') }] }, /Gaby is not qualified for Blood Bank/);
+    await bad({ pins: [{ employee_id: empId('Julie'), date: d, station_id: stnId('CH') }] }, /Julie is not qualified for Chemistry/);
+    await bad({ pins: [{ employee_id: empId('Julie'), date: '2027-12-01', station_id: stnId('MC') }] }, /not in 2027-11/);
+    await bad({
+      pins: [{ employee_id: empId('Julie'), date: d, station_id: stnId('MC') }],
+      exclusions: [{ employee_id: empId('Julie'), date: d }],
+    }, /more than one draft edit/);
+    await bad({ pins: [{ employee_id: empId('Julie'), date: d }] }, /./);
+    // On leave
+    const julie = empId('Julie');
+    h.db.prepare("INSERT INTO time_off (employee_id, date, off_type, leave_type) VALUES (?, ?, 'full', 'sick')").run(julie, `${MONTH}-10`);
+    try {
+      await bad({ pins: [{ employee_id: julie, date: `${MONTH}-10`, station_id: stnId('MC') }] }, /Julie is on leave/);
+    } finally {
+      h.db.prepare('DELETE FROM time_off WHERE employee_id = ? AND date = ?').run(julie, `${MONTH}-10`);
+    }
+    // A locked cell can't be excluded or pinned elsewhere
+    const lockedRow = one<{ id: number; employee_id: number; date: string; station_id: number }>(
+      "SELECT id, employee_id, date, station_id FROM schedule_assignments WHERE date LIKE ? || '%' AND station_id IS NOT NULL ORDER BY date LIMIT 1", MONTH);
+    await api('PATCH', `/api/schedule/${lockedRow.id}`, { locked: true });
+    try {
+      await bad({ exclusions: [{ employee_id: lockedRow.employee_id, date: lockedRow.date }] }, /locked/);
+      // Pinning it where it already is is fine
+      const ok = await api('POST', '/api/schedule/generate', { month: MONTH, clear: true, dryRun: true, pins: [{ employee_id: lockedRow.employee_id, date: lockedRow.date, station_id: lockedRow.station_id }] });
+      assert.equal(ok.status, 200);
+    } finally {
+      await api('PATCH', `/api/schedule/${lockedRow.id}`, { locked: false });
+    }
+    assert.deepEqual(saved(MONTH), before, 'refused requests wrote nothing');
+  });
+});
