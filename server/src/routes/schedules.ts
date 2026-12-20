@@ -11,7 +11,11 @@ const assignmentSchema = z.object({
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   station_id: z.number().int().positive().nullable().optional(),
   force: z.boolean().optional(),
+  activity: z.enum(['work', 'training', 'orientation']).optional(),
+  locked: z.union([z.boolean(), z.literal(0), z.literal(1)]).optional(),
 });
+
+const ASSIGNMENT_COLS = 'sa.id, sa.employee_id, sa.shift_id, sa.date, sa.station_id, sa.locked, sa.source, sa.activity';
 
 // ─── Manual-edit validation ───
 
@@ -22,9 +26,11 @@ interface StationRow { id: number; name: string; require_cls: number; is_active:
  * - the employee must be qualified (employee_stations); someone with no qualifications
  *   at all is treated as qualified for every bench station (supervisors: every station);
  * - an MLT may not work a CLS-only bench station (require_cls = 0, e.g. Blood Bank).
+ * Training/orientation is how people become qualified, so it skips the qualification check
+ * (the MLT/CLS-only rule still applies).
  * Returns { status, error } when the placement is not allowed, otherwise null.
  */
-function stationPlacementError(employeeId: number, stationId: number | null | undefined): { status: number; error: string } | null {
+function stationPlacementError(employeeId: number, stationId: number | null | undefined, activity = 'work'): { status: number; error: string } | null {
   if (stationId == null) return null;
   const emp = db.prepare('SELECT id, name, role FROM employees WHERE id = ?').get(employeeId) as
     { id: number; name: string; role: string } | undefined;
@@ -40,7 +46,7 @@ function stationPlacementError(employeeId: number, stationId: number | null | un
   const qualified = quals.length > 0
     ? quals.includes(station.id)
     : (emp.role === 'admin' || !isAdminStation);
-  if (!qualified) return { status: 400, error: `${emp.name} is not qualified for ${station.name}` };
+  if (!qualified && activity === 'work') return { status: 400, error: `${emp.name} is not qualified for ${station.name}` };
 
   if (emp.role === 'mlt' && !isAdminStation && station.require_cls === 0) {
     return { status: 400, error: `${station.name} is CLS-only — an MLT can't be assigned there` };
@@ -78,7 +84,7 @@ router.get('/', (req, res) => {
   }
 
   const assignments = db.prepare(`
-    SELECT sa.id, sa.employee_id, sa.shift_id, sa.date, sa.station_id,
+    SELECT ${ASSIGNMENT_COLS},
            e.name as employee_name, e.employment_type,
            s.name as shift_name, s.start_time, s.end_time,
            st.name as station_name
@@ -101,19 +107,22 @@ router.post('/', (req, res) => {
   }
 
   const { employee_id, shift_id, date, station_id, force } = parsed.data;
+  const activity = parsed.data.activity ?? 'work';
+  const locked = parsed.data.locked ? 1 : 0;
 
-  const stationError = stationPlacementError(employee_id, station_id);
+  const stationError = stationPlacementError(employee_id, station_id, activity);
   if (stationError) {
     return res.status(stationError.status).json({ error: stationError.error });
   }
 
-  // Check time-off conflict (only full-day PTO blocks assignment; partial PTO still works)
+  // Check time-off conflict (any full-day leave blocks assignment; partial PTO still works)
   const timeOff = db.prepare(
-    "SELECT id, off_type FROM time_off WHERE employee_id = ? AND date = ?"
+    "SELECT id, off_type, leave_type FROM time_off WHERE employee_id = ? AND date = ?"
   ).get(employee_id, date) as any;
 
-  if (timeOff && timeOff.off_type === 'full') {
-    return res.status(409).json({ error: 'Employee is on full-day PTO this date' });
+  if (timeOff && (timeOff.off_type === 'full' || timeOff.leave_type !== 'pto')) {
+    const what: Record<string, string> = { pto: 'full-day PTO', sick: 'sick leave', loa: 'leave of absence', jury: 'jury duty' };
+    return res.status(409).json({ error: `Employee is on ${what[timeOff.leave_type] ?? 'full-day PTO'} this date` });
   }
 
   // Check duplicate assignment
@@ -169,11 +178,11 @@ router.post('/', (req, res) => {
 
   try {
     const result = db.prepare(
-      'INSERT INTO schedule_assignments (employee_id, shift_id, date, station_id) VALUES (?, ?, ?, ?)'
-    ).run(employee_id, shift_id, date, station_id ?? null);
+      "INSERT INTO schedule_assignments (employee_id, shift_id, date, station_id, source, activity, locked) VALUES (?, ?, ?, ?, 'manual', ?, ?)"
+    ).run(employee_id, shift_id, date, station_id ?? null, activity, locked);
 
     const assignment = db.prepare(`
-      SELECT sa.id, sa.employee_id, sa.shift_id, sa.date, sa.station_id,
+      SELECT ${ASSIGNMENT_COLS},
              e.name as employee_name, e.employment_type,
              s.name as shift_name, st.name as station_name
       FROM schedule_assignments sa
@@ -206,7 +215,8 @@ router.get('/employee/:id', (req, res) => {
   }
   const assignments = db.prepare(`
     SELECT sa.id, sa.date, sa.shift_id, s.name AS shift_name, s.start_time, s.end_time,
-           sa.station_id, st.name AS station_name, st.abbr AS station_abbr
+           sa.station_id, st.name AS station_name, st.abbr AS station_abbr,
+           sa.locked, sa.source, sa.activity
     FROM schedule_assignments sa
     JOIN shifts s ON sa.shift_id = s.id
     LEFT JOIN stations st ON sa.station_id = st.id
@@ -214,7 +224,7 @@ router.get('/employee/:id', (req, res) => {
     ORDER BY sa.date, sa.shift_id
   `).all(req.params.id, month);
   const timeOff = db.prepare(`
-    SELECT id, date, off_type, start_time, end_time, reason FROM time_off
+    SELECT id, date, off_type, leave_type, start_time, end_time, reason FROM time_off
     WHERE employee_id = ? AND date LIKE ? || '%' ORDER BY date
   `).all(req.params.id, month);
   res.json({ employee, month, assignments, time_off: timeOff });
@@ -231,45 +241,92 @@ router.get('/warnings', (req, res) => {
 });
 
 // Auto-generate schedule for a month
+//
+//   { month, clear?, from?, dryRun? }
+//
+// What is kept (never touched) and what is regenerated:
+//   - locked rows and training/orientation rows are always kept;
+//   - from: 'YYYY-MM-DD' — rows dated >= from are discarded and regenerated, earlier ones kept;
+//   - clear: true (no from) — every other row of the month is discarded;
+//   - neither — everything already scheduled (incl. manual edits) is kept and the rest of
+//     the month is planned around it.
+// The generator is deterministic (seeded by month), so a dryRun returns exactly what the
+// same request without dryRun will save. dryRun writes nothing.
+const generateSchema = z.object({
+  month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'month required (YYYY-MM)'),
+  clear: z.boolean().optional(),
+  from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'from must be YYYY-MM-DD').optional(),
+  dryRun: z.boolean().optional(),
+});
+
+type Row = { id: number; employee_id: number; shift_id: number; date: string; station_id: number | null; locked: number; source: string; activity: string };
+
 router.post('/generate', (req, res) => {
-  const { month, clear } = req.body;
-  if (!month || !/^\d{4}-\d{2}$/.test(month)) {
-    return res.status(400).json({ error: 'month required (YYYY-MM)' });
+  const parsed = generateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    const monthBad = parsed.error.issues.some(i => i.path[0] === 'month');
+    return res.status(400).json({ error: monthBad ? 'month required (YYYY-MM)' : parsed.error.flatten() });
+  }
+  const { month, clear, from, dryRun } = parsed.data;
+  if (from && !from.startsWith(month)) {
+    return res.status(400).json({ error: `from (${from}) must be a date in ${month}` });
   }
 
-  // Optionally clear existing assignments for the month
-  if (clear) {
-    db.prepare("DELETE FROM schedule_assignments WHERE date LIKE ? || '%'").run(month);
-  }
-
-  // Without clear, whatever is already scheduled (incl. manual edits) is kept as-is and
-  // the generator plans the rest of the month around it.
   const existing = db.prepare(
-    "SELECT employee_id, shift_id, date, station_id FROM schedule_assignments WHERE date LIKE ? || '%'"
-  ).all(month) as { employee_id: number; shift_id: number; date: string; station_id: number | null }[];
-  const existingKeys = new Set(existing.map(a => `${a.employee_id}|${a.date}`));
+    `SELECT id, employee_id, shift_id, date, station_id, locked, source, activity
+     FROM schedule_assignments WHERE date LIKE ? || '%' ORDER BY date, employee_id`
+  ).all(month) as Row[];
+  const alwaysKept = (r: Row) => r.locked === 1 || r.activity !== 'work';
+  const keep = existing.filter(r => alwaysKept(r) || (from ? r.date < from : !clear));
+  const keepIds = new Set(keep.map(r => r.id));
+  const discard = existing.filter(r => !keepIds.has(r.id));
+  const keptKeys = new Set(keep.map(a => `${a.employee_id}|${a.date}`));
 
-  const { assignments, warnings } = generateSchedule(month, { fixedAssignments: existing });
-  const toInsert = assignments.filter(a => !existingKeys.has(`${a.employee_id}|${a.date}`));
+  const { assignments, warnings } = generateSchedule(month, {
+    fixedAssignments: keep.map(r => ({ employee_id: r.employee_id, shift_id: r.shift_id, date: r.date, station_id: r.station_id, activity: r.activity, locked: r.locked })),
+  });
+  const toInsert = assignments.filter(a => !keptKeys.has(`${a.employee_id}|${a.date}`));
 
-  // Batch insert
-  const insert = db.prepare('INSERT OR IGNORE INTO schedule_assignments (employee_id, shift_id, date, station_id) VALUES (?, ?, ?, ?)');
-  const insertAll = db.transaction(() => {
+  // Compare with what is saved now: a new row with no discarded row for that person+day is
+  // "added", one that differs in shift or station is "changed"; a discarded row with no new
+  // row is "removed". Rows regenerated identically count only toward total.
+  const discardedBy = new Map(discard.map(r => [`${r.employee_id}|${r.date}`, r]));
+  const newKeys = new Set(toInsert.map(a => `${a.employee_id}|${a.date}`));
+  let added = 0, changed = 0;
+  for (const a of toInsert) {
+    const old = discardedBy.get(`${a.employee_id}|${a.date}`);
+    if (!old) added++;
+    else if (old.shift_id !== a.shift_id || (old.station_id ?? null) !== (a.station_id ?? null)) changed++;
+  }
+  const removed = discard.filter(r => !newKeys.has(`${r.employee_id}|${r.date}`)).length;
+  const summary = { total: keep.length + toInsert.length, kept: keep.length, added, changed, removed };
+
+  if (dryRun) {
+    const rows = [
+      ...keep.map(r => ({ employee_id: r.employee_id, shift_id: r.shift_id, date: r.date, station_id: r.station_id, kept: true })),
+      ...toInsert.map(a => ({ employee_id: a.employee_id, shift_id: a.shift_id, date: a.date, station_id: a.station_id ?? null, kept: false })),
+    ].sort((x, y) => x.date.localeCompare(y.date) || x.employee_id - y.employee_id);
+    return res.json({ dryRun: true, assignments: rows, warnings, summary });
+  }
+
+  const del = db.prepare('DELETE FROM schedule_assignments WHERE id = ?');
+  const insert = db.prepare("INSERT OR IGNORE INTO schedule_assignments (employee_id, shift_id, date, station_id, source) VALUES (?, ?, ?, ?, 'generated')");
+  const inserted = db.transaction(() => {
+    for (const r of discard) del.run(r.id);
     let count = 0;
     for (const a of toInsert) {
-      const result = insert.run(a.employee_id, a.shift_id, a.date, a.station_id ?? null);
-      if (result.changes > 0) count++;
+      if (insert.run(a.employee_id, a.shift_id, a.date, a.station_id ?? null).changes > 0) count++;
     }
     return count;
-  });
-
-  const inserted = insertAll();
+  })();
 
   res.json({
     generated: toInsert.length,
     inserted,
     skipped: toInsert.length - inserted,
-    kept: existing.length,
+    kept: keep.length,
+    removed: discard.length,
+    summary,
     warnings,
   });
 });
@@ -465,27 +522,41 @@ router.post('/pto-impact', (req, res) => {
   });
 });
 
-// Update assignment (station change)
+// Update an assignment: any of { station_id, locked, activity }.
+// A station or activity change is a manual edit (source becomes 'manual'); locking is not.
 const patchSchema = z.object({
-  station_id: z.number().int().positive().nullable(),
+  station_id: z.number().int().positive().nullable().optional(),
+  locked: z.union([z.boolean(), z.literal(0), z.literal(1)]).optional(),
+  activity: z.enum(['work', 'training', 'orientation']).optional(),
+}).refine(p => p.station_id !== undefined || p.locked !== undefined || p.activity !== undefined, {
+  message: 'Nothing to update: send station_id, locked and/or activity',
 });
 router.patch('/:id', (req, res) => {
   const parsed = patchSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ error: parsed.error.flatten() });
   }
-  const current = db.prepare('SELECT id, employee_id FROM schedule_assignments WHERE id = ?').get(req.params.id) as
-    { id: number; employee_id: number } | undefined;
+  const current = db.prepare('SELECT id, employee_id, station_id, activity FROM schedule_assignments WHERE id = ?').get(req.params.id) as
+    { id: number; employee_id: number; station_id: number | null; activity: string } | undefined;
   if (!current) {
     return res.status(404).json({ error: 'Assignment not found' });
   }
-  const stationError = stationPlacementError(current.employee_id, parsed.data.station_id);
-  if (stationError) {
-    return res.status(stationError.status).json({ error: stationError.error });
+  const { station_id, locked, activity } = parsed.data;
+  // Validate the resulting placement whenever the station or the activity changes
+  if (station_id !== undefined || activity !== undefined) {
+    const stationError = stationPlacementError(current.employee_id,
+      station_id !== undefined ? station_id : current.station_id, activity ?? current.activity);
+    if (stationError) {
+      return res.status(stationError.status).json({ error: stationError.error });
+    }
   }
-  db.prepare('UPDATE schedule_assignments SET station_id = ? WHERE id = ?').run(parsed.data.station_id, current.id);
+  db.transaction(() => {
+    if (station_id !== undefined) db.prepare("UPDATE schedule_assignments SET station_id = ?, source = 'manual' WHERE id = ?").run(station_id, current.id);
+    if (activity !== undefined) db.prepare("UPDATE schedule_assignments SET activity = ?, source = 'manual' WHERE id = ?").run(activity, current.id);
+    if (locked !== undefined) db.prepare('UPDATE schedule_assignments SET locked = ? WHERE id = ?').run(locked ? 1 : 0, current.id);
+  })();
   const updated = db.prepare(`
-    SELECT sa.id, sa.employee_id, sa.shift_id, sa.date, sa.station_id,
+    SELECT ${ASSIGNMENT_COLS},
            e.name as employee_name, e.employment_type,
            s.name as shift_name, s.start_time, s.end_time,
            st.name as station_name
@@ -522,8 +593,8 @@ router.post('/swap', (req, res) => {
   }
 
   db.transaction(() => {
-    db.prepare('UPDATE schedule_assignments SET station_id = ? WHERE id = ?').run(b.station_id, a.id);
-    db.prepare('UPDATE schedule_assignments SET station_id = ? WHERE id = ?').run(a.station_id, b.id);
+    db.prepare("UPDATE schedule_assignments SET station_id = ?, source = 'manual' WHERE id = ?").run(b.station_id, a.id);
+    db.prepare("UPDATE schedule_assignments SET station_id = ?, source = 'manual' WHERE id = ?").run(a.station_id, b.id);
   })();
 
   res.json({ ok: true });
