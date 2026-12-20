@@ -9,11 +9,33 @@ permissions:
   contents: write
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Install dependencies
+        run: pnpm install
+
+      - name: Run integration tests
+        run: pnpm --dir server test
+
   build:
+    needs: test
     strategy:
       matrix:
         include:
-          - os: windows-latest
+          # Pinned: windows-latest moved to a Visual Studio 2026 image that
+          # @electron/rebuild 3.x can't detect when compiling better-sqlite3.
+          - os: windows-2022
             cmd: pnpm electron:build
             artifact: dist-electron/*.exe
           - os: macos-latest
@@ -53,7 +75,7 @@ jobs:
       - name: Download Windows artifacts
         uses: actions/download-artifact@v4
         with:
-          name: release-windows-latest
+          name: release-windows-2022
           path: artifacts/
 
       - name: Download Mac artifacts
