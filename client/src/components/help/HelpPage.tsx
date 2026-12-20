@@ -208,30 +208,43 @@ const SECTIONS: HelpSection[] = [
   },
 
   // ────────────────────────────────────────────
-  // GENERATING A SCHEDULE
+  // AUTO-GENERATE AND DRAFTS
   // ────────────────────────────────────────────
-  { id: 'generating', title: 'Generating a Schedule', tags: 'auto-generate algorithm multi-pass layer pipeline clear confirmation',
+  { id: 'generating', title: 'Auto-Generate and drafts', tags: 'auto-generate generate draft preview accept discard keep current pin move day off fill gaps replace review',
     render: () => <>
-      <P>On the <B>Schedule</B> page, click <B>Auto-Generate</B>.</P>
-      <P>The dialog asks what to do with assignments that already exist:</P>
+      <P>On the <B>Schedule</B> page, click <B>Auto-Generate…</B> and pick what to keep:</P>
       <UL items={[
-        <><B>Keep existing assignments, fill gaps only</B> (default) — manual edits and past days stay exactly as they are; the generator plans the rest of the month around them.</>,
-        <><B>Replace from today onward</B> (current month only) — removes assignments dated today or later and regenerates those days; past days are kept.</>,
-        <><B>Replace the whole month</B> — removes every assignment for the month (the dialog shows how many) and starts over.</>,
+        <><B>Fill gaps only</B> — everything already on the schedule stays. Only empty days are planned.</>,
+        <><B>Replace from a date</B> — days before the date and your hand edits stay. From the date on, the rest is planned again.</>,
+        <><B>Replace the whole month</B> — your hand edits are replaced too.</>,
       ]} />
-      <Callout type="info">When it finishes, a message tells you how many assignments were kept and how many were added.</Callout>
-      <H3>Algorithm Summary</H3>
-      <OL items={[
-        'Day assignment — assigns employees to shifts based on default shift, hour targets, weekend rules, blocked days, required shifts, and PTO.',
-        <>Station assignment — 7-layer pipeline:<br />
-          <span className="text-xs text-gray-500 leading-relaxed">
-            L1: Blood Bank (1 CLS, weighted) → L2: MLT placement (1 per station) → L3: Admin default → L4: CLS rotation (proportional weights) → L5: Admin-parked MLT fill → L6: Per-diem fill → L7: Overflow placement.
-          </span>
-        </>,
-        'Repair pass — iteratively fixes understaffing, overstaffing, missing CLS, duplicate MLTs.',
-        'Partial PTO coverage — finds same-role backups (runs last so nothing undoes it).',
-        'Multi-pass optimization — runs 25 passes with randomized orderings, keeps the best-scoring result.',
+      <P>Locked cells and leave always stay. Click <B>Preview</B>: the schedule now shows the <B>draft</B>. A blue bar at the top says how many cells change.</P>
+      <H3>Reading the draft</H3>
+      <UL items={[
+        <>Changed cells have a <B>blue outline</B>. The new code is big; what's saved now is small and struck through.</>,
+        <><B>+C</B> means a new shift at Chemistry. <B>OFF</B> over a struck <B>C</B> means the draft takes that shift away.</>,
+        <>The coverage rows, the issue cards and the Station mix column all show the draft.</>,
+        <>Tick <B>Show only changed rows</B> to see just the people who change.</>,
       ]} />
+      <H3>Changing the draft</H3>
+      <P>Click any cell. You can <B>Keep current</B> (what's saved now), <B>Move to</B> another station, give a <B>Day off</B>, or <B>Assign to</B> a station on an off day. Typing a station code or pressing Delete works too. The draft is planned again around your choice, and the cell gets a small pin. Click it again and choose <B>Remove pin</B> to let Auto-Generate decide.</P>
+      <H3>Accept or discard</H3>
+      <P><B>Accept</B> saves exactly what you see. <B>Discard</B> throws the draft away; nothing changes. Nothing is saved until you accept. Leaving the month with a draft open asks first.</P>
+    </>,
+  },
+
+  // ────────────────────────────────────────────
+  // LOCKING A CELL
+  // ────────────────────────────────────────────
+  { id: 'locking', title: 'Locking a cell', tags: 'lock unlock locked keep auto-generate protect L shortcut',
+    render: () => <>
+      <P>A locked cell is never changed by Auto-Generate, even with <B>Replace the whole month</B>. Use it for shifts you have promised someone.</P>
+      <UL items={[
+        <>On the schedule: click the cell, then <B>Lock this cell</B> (or <B>Unlock</B>). The keyboard shortcut is <B>L</B>.</>,
+        <>On the day board: click <B>Lock</B> on the person's card.</>,
+        <>Locked cells show a small lock. Hover a cell to read “Locked: Auto-Generate never changes this cell”.</>,
+      ]} />
+      <P>You can still change a locked cell by hand. Unlock it if you want Auto-Generate to plan it again.</P>
     </>,
   },
 
@@ -480,7 +493,8 @@ const SECTIONS: HelpSection[] = [
             <KbRow input="Click date header" action="Open day detail modal for that date." />
             <KbRow input="Click employee name" action="Open employee detail panel (grid) or modal (employees page)." />
             <KbRow input="Click station badge (legend)" action="Open station style editor (color + abbreviation)." />
-            <KbRow input="Click assigned cell" action="Open actions modal (change station, swap, remove)." />
+            <KbRow input="Click assigned cell" action="Open actions (lock or unlock, change station, swap, remove). In a draft: keep current, move or day off." />
+            <KbRow input={<Kbd>L</Kbd>} action="Lock or unlock the selected cell." />
             <KbRow input="Click empty cell (—)" action="Open assignment modal to schedule someone." />
           </tbody>
         </table>

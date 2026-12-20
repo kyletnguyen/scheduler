@@ -1,4 +1,4 @@
-import { BrowserRouter, Routes, Route } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, Navigate, useSearchParams } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Toaster } from 'react-hot-toast';
 import AppShell from './components/layout/AppShell';
@@ -7,7 +7,6 @@ import EmployeeList from './components/employees/EmployeeList';
 import StationList from './components/stations/StationList';
 import HelpPage from './components/help/HelpPage';
 import SendPage from './components/send/SendPage';
-import ReviewPage from './components/review/ReviewPage';
 import RulesPage from './components/rules/RulesPage';
 import EmployeeProfilePage from './components/employees/EmployeeProfilePage';
 import DayBoardPage from './components/day/DayBoardPage';
@@ -17,6 +16,13 @@ const queryClient = new QueryClient({
     queries: { refetchOnWindowFocus: false, retry: 1 },
   },
 });
+
+/** The old Generate & review page: drafts now open on the month view (/review?month= links still work). */
+function ReviewRedirect() {
+  const [sp] = useSearchParams();
+  const m = sp.get('month');
+  return <Navigate to={m && /^\d{4}-\d{2}$/.test(m) ? `/?month=${m}` : '/'} replace />;
+}
 
 export default function App() {
   return (
@@ -29,7 +35,7 @@ export default function App() {
             <Route path="/stations" element={<StationList />} />
             <Route path="/help" element={<HelpPage />} />
             <Route path="/send" element={<SendPage />} />
-            <Route path="/review" element={<ReviewPage />} />
+            <Route path="/review" element={<ReviewRedirect />} />
             <Route path="/rules" element={<RulesPage />} />
             <Route path="/employees/:id" element={<EmployeeProfilePage />} />
             <Route path="/day/:date" element={<DayBoardPage />} />

@@ -5,6 +5,8 @@
 import type { Employee, ScheduleAssignment, Shift, Station, TimeOffEntry } from '../../types';
 import { cellState, dayOfWeek, personalHours, type CellState, type RosterBand } from '../../utils/monthView';
 import { mixVsTarget, type MixResult } from '../../utils/mix';
+import { mixTiles, type MixTiles } from '../../utils/mixTiles';
+import { draftKey, type DraftMark, type DraftOverride } from '../../utils/draftMode';
 import { formatDayLabel } from '../../utils/availability';
 import { PALETTE, type StationDisplay, type Swatch } from '../../utils/stationStyles';
 
@@ -32,6 +34,10 @@ export interface CellView {
   weekend: boolean;
   /** Heavier rule on the left (weekend boundaries). */
   ruleLeft: boolean;
+  /** Draft mode: how this cell changes from the saved month. */
+  draftMark?: DraftMark;
+  /** Draft mode: the manager's edit on this cell (pin or day off). */
+  override?: DraftOverride;
 }
 
 export interface RowModel {
@@ -42,6 +48,8 @@ export interface RowModel {
   tag: string;
   cells: CellView[];
   mix: MixResult | null;
+  /** The "Station mix (actual · goal)" tiles. */
+  tiles: MixTiles | null;
 }
 
 export interface BandModel {
@@ -61,6 +69,8 @@ export interface RosterModelInput {
   getStationDisplay: (name: string) => StationDisplay;
   /** Shift names shown ("AM"…); guests only show assignments on these. */
   visibleShiftNames: Set<string>;
+  /** Draft mode: changed cells and the manager's edits, keyed by draftKey(employee, date). */
+  draft?: { marks: Map<string, DraftMark>; overrides: Map<string, DraftOverride> };
 }
 
 export const isWeekendDate = (d: string) => { const w = dayOfWeek(d); return w === 0 || w === 6; };
@@ -112,6 +122,14 @@ export function buildRosterModel(inp: RosterModelInput): BandModel[] {
           case 'off': swatch = PALETTE.off; break;
           default: swatch = null;
         }
+        const k = draftKey(emp.id, date);
+        const draftMark = guest ? undefined : inp.draft?.marks.get(k);
+        const override = guest ? undefined : inp.draft?.overrides.get(k);
+        if (draftMark?.change === 'removed') swatch = PALETTE.off;
+        const draftNote = [
+          draftMark ? `${draftMark.sentence}` : '',
+          override ? (override.kind === 'pin' ? 'kept by you (pinned)' : 'kept off by you (pinned)') : '',
+        ].filter(Boolean).join(' · ');
         const shiftNote = crossShift && a ? ` (${a.shift_name} shift; normally ${emp.default_shift.toUpperCase()})` : '';
         return {
           date,
@@ -121,12 +139,20 @@ export function buildRosterModel(inp: RosterModelInput): BandModel[] {
           conflict: state.kind === 'leave-conflict',
           dashed: state.kind === 'training' || state.kind === 'orientation',
           crossShift,
-          ariaLabel: `${emp.name}, ${formatDayLabel(date)}: ${state.label}${shiftNote}`,
+          ariaLabel: `${emp.name}, ${formatDayLabel(date)}: ${draftMark?.change === 'removed' ? 'Day off' : state.label}${shiftNote}${draftNote ? ` · ${draftNote}` : ''}`,
           weekend: isWeekendDate(date),
           ruleLeft: ruleLeftOf(date, i),
+          draftMark,
+          override,
         };
       });
       const mix = guest ? null : mixVsTarget(
+        emp,
+        inp.assignments.filter(x => x.employee_id === emp.id),
+        inp.stations,
+        s => getStationDisplay(s.name).code,
+      );
+      const tiles = guest ? null : mixTiles(
         emp,
         inp.assignments.filter(x => x.employee_id === emp.id),
         inp.stations,
@@ -140,6 +166,7 @@ export function buildRosterModel(inp: RosterModelInput): BandModel[] {
         tag: guest ? emp.default_shift.toUpperCase() : emp.employment_type === 'per-diem' ? 'per diem' : emp.employment_type === 'part-time' ? 'part-time' : '',
         cells,
         mix,
+        tiles,
       };
     }),
   }));

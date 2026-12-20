@@ -242,7 +242,7 @@ router.get('/warnings', (req, res) => {
 
 // Auto-generate schedule for a month
 //
-//   { month, clear?, from?, dryRun? }
+//   { month, clear?, from?, dryRun?, pins?, exclusions? }
 //
 // What is kept (never touched) and what is regenerated:
 //   - locked rows and training/orientation rows are always kept;
@@ -251,16 +251,94 @@ router.get('/warnings', (req, res) => {
 //   - clear: true (no from) — every other row of the month is discarded;
 //   - neither — everything already scheduled (incl. manual edits) is kept and the rest of
 //     the month is planned around it.
+// Draft edits (from the month view's draft mode):
+//   - pins: [{ employee_id, date, station_id, shift_id? }] — this person works this station that
+//     day (on shift_id, else the shift saved for that day, else their home shift). Validated like
+//     a manual edit (qualification, CLS-only, leave) → 400 with the reason. A pin replaces any
+//     unlocked row of that person-day and is saved with source='manual'.
+//   - exclusions: [{ employee_id, date }] — this person is off that day: any unlocked row of that
+//     person-day is dropped and the generator won't schedule them (like a one-day block).
+//   A locked row can't be pinned elsewhere or excluded (400): unlock it first.
 // The generator is deterministic (seeded by month), so a dryRun returns exactly what the
 // same request without dryRun will save. dryRun writes nothing.
+const pinSchema = z.object({
+  employee_id: z.number().int().positive(),
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  station_id: z.number().int().positive(),
+  shift_id: z.number().int().positive().optional(),
+});
+const exclusionSchema = z.object({
+  employee_id: z.number().int().positive(),
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+});
 const generateSchema = z.object({
   month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'month required (YYYY-MM)'),
   clear: z.boolean().optional(),
   from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'from must be YYYY-MM-DD').optional(),
   dryRun: z.boolean().optional(),
+  pins: z.array(pinSchema).max(2000).optional(),
+  exclusions: z.array(exclusionSchema).max(2000).optional(),
 });
 
 type Row = { id: number; employee_id: number; shift_id: number; date: string; station_id: number | null; locked: number; source: string; activity: string };
+type Pin = z.infer<typeof pinSchema>;
+type Exclusion = z.infer<typeof exclusionSchema>;
+const SHIFT_KEYS: Record<string, string> = { am: 'AM', pm: 'PM', night: 'Night', floater: 'AM' };
+
+/**
+ * Check draft pins and exclusions against the month and the saved rows. Returns the pins with
+ * their shift resolved, or an error message (400).
+ */
+function resolveDraftEdits(month: string, pins: Pin[], exclusions: Exclusion[], existing: Row[]):
+  { pins: (Pin & { shift_id: number })[] } | { error: string } {
+  const byKey = new Map(existing.map(r => [`${r.employee_id}|${r.date}`, r]));
+  const seen = new Set<string>();
+  const nameOf = (id: number) => (db.prepare('SELECT name FROM employees WHERE id = ?').get(id) as { name: string } | undefined)?.name;
+  const shiftIds = new Set((db.prepare('SELECT id FROM shifts').all() as { id: number }[]).map(s => s.id));
+  const shiftByName = new Map((db.prepare('SELECT id, name FROM shifts').all() as { id: number; name: string }[]).map(s => [s.name, s.id]));
+  const out: (Pin & { shift_id: number })[] = [];
+
+  const common = (x: { employee_id: number; date: string }, what: string): string | null => {
+    if (!x.date.startsWith(month)) return `${what} date ${x.date} is not in ${month}`;
+    const k = `${x.employee_id}|${x.date}`;
+    if (seen.has(k)) return `${nameOf(x.employee_id) ?? `Employee ${x.employee_id}`} has more than one draft edit on ${x.date}`;
+    seen.add(k);
+    const emp = db.prepare('SELECT id, name, is_active FROM employees WHERE id = ?').get(x.employee_id) as { id: number; name: string; is_active: number } | undefined;
+    if (!emp || !emp.is_active) return `Employee ${x.employee_id} not found`;
+    return null;
+  };
+
+  for (const p of pins) {
+    const err = common(p, 'Pin');
+    if (err) return { error: err };
+    const name = nameOf(p.employee_id)!;
+    const placement = stationPlacementError(p.employee_id, p.station_id);
+    if (placement) return { error: placement.error };
+    const leave = db.prepare('SELECT off_type, leave_type FROM time_off WHERE employee_id = ? AND date = ?').get(p.employee_id, p.date) as
+      { off_type: string; leave_type: string | null } | undefined;
+    if (leave && (leave.off_type === 'full' || (leave.leave_type != null && leave.leave_type !== 'pto'))) {
+      return { error: `${name} is on leave on ${p.date}` };
+    }
+    const row = byKey.get(`${p.employee_id}|${p.date}`);
+    let shiftId = p.shift_id;
+    if (shiftId !== undefined && !shiftIds.has(shiftId)) return { error: `Shift ${shiftId} not found` };
+    if (shiftId === undefined) shiftId = row?.shift_id;
+    if (shiftId === undefined) {
+      const home = (db.prepare('SELECT default_shift FROM employees WHERE id = ?').get(p.employee_id) as { default_shift: string }).default_shift;
+      shiftId = shiftByName.get(SHIFT_KEYS[home] ?? 'AM') ?? [...shiftIds][0];
+    }
+    if (row?.locked === 1 && (row.station_id !== p.station_id || row.shift_id !== shiftId)) {
+      return { error: `${name}'s ${p.date} is locked — unlock it first` };
+    }
+    out.push({ ...p, shift_id: shiftId! });
+  }
+  for (const x of exclusions) {
+    const err = common(x, 'Day off');
+    if (err) return { error: err };
+    if (byKey.get(`${x.employee_id}|${x.date}`)?.locked === 1) return { error: `${nameOf(x.employee_id)}'s ${x.date} is locked — unlock it first` };
+  }
+  return { pins: out };
+}
 
 router.post('/generate', (req, res) => {
   const parsed = generateSchema.safeParse(req.body);
@@ -277,16 +355,32 @@ router.post('/generate', (req, res) => {
     `SELECT id, employee_id, shift_id, date, station_id, locked, source, activity
      FROM schedule_assignments WHERE date LIKE ? || '%' ORDER BY date, employee_id`
   ).all(month) as Row[];
+
+  const edits = resolveDraftEdits(month, parsed.data.pins ?? [], parsed.data.exclusions ?? [], existing);
+  if ('error' in edits) return res.status(400).json({ error: edits.error });
+  const pins = edits.pins;
+  const exclusions = parsed.data.exclusions ?? [];
+  // Person-days the draft edits decide: their unlocked saved rows are replaced
+  const editedKeys = new Set([...pins, ...exclusions].map(x => `${x.employee_id}|${x.date}`));
+
   const alwaysKept = (r: Row) => r.locked === 1 || r.activity !== 'work';
   // "Replace from a date" regenerates only generated rows on/after that date: manual edits stay.
   // "Replace all" (clear) discards everything except locked and training/orientation rows.
-  const keep = existing.filter(r => alwaysKept(r) || (from ? (r.date < from || r.source === 'manual') : !clear));
+  const keep = existing.filter(r => r.locked === 1
+    || (!editedKeys.has(`${r.employee_id}|${r.date}`) && (alwaysKept(r) || (from ? (r.date < from || r.source === 'manual') : !clear))));
   const keepIds = new Set(keep.map(r => r.id));
   const discard = existing.filter(r => !keepIds.has(r.id));
   const keptKeys = new Set(keep.map(a => `${a.employee_id}|${a.date}`));
+  // A pin identical to a locked row is just that row
+  const newPins = pins.filter(p => !keptKeys.has(`${p.employee_id}|${p.date}`));
+  const pinKeys = new Set(newPins.map(p => `${p.employee_id}|${p.date}`));
 
   const { assignments, warnings } = generateSchedule(month, {
-    fixedAssignments: keep.map(r => ({ employee_id: r.employee_id, shift_id: r.shift_id, date: r.date, station_id: r.station_id, activity: r.activity, locked: r.locked })),
+    fixedAssignments: [
+      ...keep.map(r => ({ employee_id: r.employee_id, shift_id: r.shift_id, date: r.date, station_id: r.station_id, activity: r.activity, locked: r.locked })),
+      ...newPins.map(p => ({ employee_id: p.employee_id, shift_id: p.shift_id, date: p.date, station_id: p.station_id, activity: 'work' })),
+    ],
+    exclusions: exclusions.length ? exclusions : undefined,
   });
   const toInsert = assignments.filter(a => !keptKeys.has(`${a.employee_id}|${a.date}`));
 
@@ -307,18 +401,22 @@ router.post('/generate', (req, res) => {
   if (dryRun) {
     const rows = [
       ...keep.map(r => ({ employee_id: r.employee_id, shift_id: r.shift_id, date: r.date, station_id: r.station_id, kept: true })),
-      ...toInsert.map(a => ({ employee_id: a.employee_id, shift_id: a.shift_id, date: a.date, station_id: a.station_id ?? null, kept: false })),
+      ...toInsert.map(a => ({
+        employee_id: a.employee_id, shift_id: a.shift_id, date: a.date, station_id: a.station_id ?? null, kept: false,
+        ...(pinKeys.has(`${a.employee_id}|${a.date}`) ? { pinned: true } : {}),
+      })),
     ].sort((x, y) => x.date.localeCompare(y.date) || x.employee_id - y.employee_id);
     return res.json({ dryRun: true, assignments: rows, warnings, summary });
   }
 
   const del = db.prepare('DELETE FROM schedule_assignments WHERE id = ?');
-  const insert = db.prepare("INSERT OR IGNORE INTO schedule_assignments (employee_id, shift_id, date, station_id, source) VALUES (?, ?, ?, ?, 'generated')");
+  const insert = db.prepare('INSERT OR IGNORE INTO schedule_assignments (employee_id, shift_id, date, station_id, source) VALUES (?, ?, ?, ?, ?)');
   const inserted = db.transaction(() => {
     for (const r of discard) del.run(r.id);
     let count = 0;
     for (const a of toInsert) {
-      if (insert.run(a.employee_id, a.shift_id, a.date, a.station_id ?? null).changes > 0) count++;
+      const source = pinKeys.has(`${a.employee_id}|${a.date}`) ? 'manual' : 'generated';
+      if (insert.run(a.employee_id, a.shift_id, a.date, a.station_id ?? null, source).changes > 0) count++;
     }
     return count;
   })();

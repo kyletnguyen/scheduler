@@ -36,6 +36,16 @@ export function LockGlyph({ size = 9, color = 'currentColor' }: { size?: number;
   );
 }
 
+/** Pin glyph for draft cells the manager decided (kept / moved / day off). Decorative. */
+export function PinGlyph({ size = 10, color = 'currentColor' }: { size?: number; color?: string }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 12 12" aria-hidden="true" focusable="false">
+      <circle cx="6" cy="4" r="3.2" fill={color} stroke="#ffffff" strokeWidth="1" />
+      <path d="M6 7.2 L6 11.5" stroke={color} strokeWidth="1.6" strokeLinecap="round" />
+    </svg>
+  );
+}
+
 /** Corner tick for hand-edited cells (decorative; the cell's label says "edited by hand"). */
 export function ManualTick({ color = '#1f4fd6' }: { color?: string }) {
   return (

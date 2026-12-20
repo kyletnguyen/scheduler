@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import toast from 'react-hot-toast';
 import { fetchMarkers, saveMarkers } from '../../api/posts';
 import type { DayMarker, MarkerKind } from '../../types';
-import { ACTIVITY_CODES, LEAVE_TYPES } from '../../utils/leave';
+import { LEAVE_TYPES } from '../../utils/leave';
 import { PALETTE, chipStyle } from '../../utils/stationStyles';
 import { violationDate } from '../../utils/rulesChecklist';
 import { weekendLabel } from '../../utils/weekendStrip';
@@ -80,16 +80,12 @@ export default function CodesAndMarkers({ month, setMonth }: { month: string; se
   const codes = [
     ...LEAVE_TYPES.map(l => ({ code: l.code, label: l.label, rule: l.rule, swatch: l.swatch, dashed: false })),
     { code: 'OFF', label: 'Scheduled day off', rule: 'full and part-time only', swatch: PALETTE.off, dashed: false },
-    ...ACTIVITY_CODES.map(a => ({
-      code: a.code === 'TRN' ? 'TRN M' : a.code, label: a.label, rule: a.rule,
-      swatch: a.code === 'TRN' ? { ...PALETTE.micro, border: PALETTE.micro.fg } : { bg: '#ffffff', fg: '#111418', border: '#3b4450' }, dashed: true,
-    })),
   ];
 
   return (
     <div className="grid gap-4" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))' }}>
       <section className={`${card} p-4`} aria-labelledby="codes-heading">
-        <h2 id="codes-heading" className={`${h2} mb-3`}>Leave and activity codes</h2>
+        <h2 id="codes-heading" className={`${h2} mb-3`}>Leave codes</h2>
         <ul className="m-0 p-0 list-none flex flex-col gap-2">
           {codes.map(c => (
             <li key={c.code} className="flex items-center gap-2.5">
@@ -100,7 +96,7 @@ export default function CodesAndMarkers({ month, setMonth }: { month: string; se
             </li>
           ))}
         </ul>
-        <p className={`m-0 mt-3 text-[13px] ${muted}`}>Leave is added on each person’s profile. TRN uses the station’s letter (TRN M = training at Micro).</p>
+        <p className={`m-0 mt-3 text-[13px] ${muted}`}>Leave is added on each person’s profile.</p>
       </section>
 
       <section className={`${card} p-4`} aria-labelledby="markers-heading">

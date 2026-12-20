@@ -131,7 +131,7 @@ export interface DayMarker {
   label: string | null;
 }
 
-// ─── Month view + Generate & review (v2.2) ───
+// ─── Month view + Auto-Generate drafts ───
 
 export type AssignmentActivity = 'work' | 'training' | 'orientation';
 export type AssignmentSource = 'generated' | 'manual';
@@ -220,6 +220,10 @@ export interface GenerateRequest {
   /** Replace from this date (yyyy-MM-dd) on; earlier days are kept. */
   from?: string;
   dryRun?: boolean;
+  /** Draft edits: keep this person at this station that day (saved as a manual edit). */
+  pins?: { employee_id: number; date: string; station_id: number; shift_id?: number }[];
+  /** Draft edits: this person is off that day. */
+  exclusions?: { employee_id: number; date: string }[];
 }
 
 export interface DraftAssignment {
@@ -229,6 +233,8 @@ export interface DraftAssignment {
   station_id: number | null;
   /** An existing assignment the generator kept as it was (locked, manual, or before `from`). */
   kept: boolean;
+  /** Placed by a pin (a draft edit). */
+  pinned?: boolean;
 }
 
 export interface DraftSummary {

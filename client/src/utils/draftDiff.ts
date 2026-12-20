@@ -1,5 +1,5 @@
 /**
- * Draft vs current schedule — the Generate & review page's diff grid and summary.
+ * Draft vs current schedule: counts per cell (the server's dryRun summary uses the same definitions).
  *
  * One assignment per person per day, so (employee, date) is the key:
  *   added     in the draft, not scheduled now

@@ -22,6 +22,29 @@ export function violationDate(date: string): string {
   return `${DOW[new Date(Date.UTC(y, m - 1, d)).getUTCDay()]} ${MON[m - 1]} ${d}`;
 }
 
+// ─── Training / orientation (hidden in the app for now) ───
+
+export const TRAINING_RULE_ID = 'training-not-coverage';
+const TRAINING_RE = /training|orientation/i;
+
+/** Drop mentions of training / orientation from a rule's wording. */
+export function stripTrainingCopy(text: string): string {
+  const t = text.replace(/\s+and training\s*\/\s*orientation shifts/gi, '');
+  const sentences = t.match(/[^.!?]+[.!?]+(\s+|$)|[^.!?]+$/g) ?? [t];
+  return sentences.filter(s => !TRAINING_RE.test(s)).join('').trim();
+}
+
+/**
+ * Training and orientation can't be set in the app for now, so the Rules page doesn't list
+ * their rule or mention them, unless the month actually has such rows.
+ */
+export function visibleRules(rules: SchedulingRule[], hasTraining: boolean): SchedulingRule[] {
+  if (hasTraining) return rules;
+  return rules
+    .filter(r => r.id !== TRAINING_RULE_ID)
+    .map(r => ({ ...r, title: stripTrainingCopy(r.title) || r.title, description: stripTrainingCopy(r.description), tests: r.tests.filter(t => !TRAINING_RE.test(t)) }));
+}
+
 export interface RuleGroup {
   category: string;
   rules: SchedulingRule[];

@@ -1,5 +1,5 @@
 /**
- * Station mix vs target — the month view's last column and the review page's mix panel.
+ * Station mix vs target — the month view's issue card (the column's tiles are in mixTiles.ts).
  *
  * Same definitions as the engine and server/test/harness.ts preferenceReport:
  *   target(station) = weight / sum of weights over the person's bench stations (Admin excluded)

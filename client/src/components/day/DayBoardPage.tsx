@@ -15,6 +15,7 @@ import { stationEligibilityFor, type StationInfo } from '../../utils/availabilit
 import { explainAssignError } from '../../utils/assignErrors';
 import { chipStyle } from '../../utils/stationStyles';
 import type { AssignmentWithMeta, Employee, TimeOffWithLeave } from '../../types';
+import { LockGlyph } from '../calendar/Chips';
 import { ROLE_CHIP, btnPrimary, btnSecondary, critBox, h1, muted, seg, segGroup, warnBox } from '../layout/styles';
 
 const DOW_LONG = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -41,6 +42,7 @@ type Selection =
 type UndoStep =
   | { kind: 'move'; assignmentId: number; from: number | null; label: string }
   | { kind: 'add'; assignmentId: number; label: string }
+  | { kind: 'lock'; assignmentId: number; locked: boolean; label: string }
   | { kind: 'remove'; employeeId: number; shiftId: number; stationId: number | null; label: string };
 
 interface Problem {
@@ -53,23 +55,47 @@ function RoleChip({ role }: { role: string }) {
   return <span className="text-xs font-bold px-2 py-0.5 rounded-full shrink-0" style={{ backgroundColor: r.bg, color: r.fg }}>{r.label}</span>;
 }
 
-function PersonCard({ p, selected, onSelect }: { p: BoardPerson; selected: boolean; onSelect: () => void }) {
+const LOCK_TIP = 'Locked: Auto-Generate never changes this cell';
+
+function PersonCard({ p, selected, onSelect, onToggleLock, busy }: { p: BoardPerson; selected: boolean; onSelect: () => void; onToggleLock: () => void; busy: boolean }) {
+  const locked = !!p.assignment.locked;
   return (
-    <button
-      type="button"
-      aria-pressed={selected}
-      onClick={onSelect}
-      className={`w-full text-left flex items-center gap-2.5 rounded-lg px-2.5 py-2 min-h-[56px] border bg-white ${
+    <div
+      className={`flex items-stretch rounded-lg border bg-white ${
         selected ? 'border-[#1f4fd6] ring-2 ring-[#1f4fd6]' : 'border-[#e3e6ea] hover:border-[#9aa3ae]'
       } ${p.counts ? '' : 'border-dashed'}`}
     >
-      <span aria-hidden className="text-[#4a525d] w-4 text-center">⋮⋮</span>
-      <span className="flex-1 min-w-0">
-        <span className="block font-semibold truncate">{p.employee.name}{p.assignment.locked ? ' · locked' : ''}</span>
-        <span className="block text-xs text-[#4a525d]">{p.sub}</span>
-      </span>
-      <RoleChip role={p.role} />
-    </button>
+      <button
+        type="button"
+        aria-pressed={selected}
+        onClick={onSelect}
+        className="flex-1 min-w-0 text-left flex items-center gap-2.5 px-2.5 py-2 min-h-[56px] rounded-l-lg"
+      >
+        <span aria-hidden className="text-[#4a525d] w-4 text-center">⋮⋮</span>
+        <span className="flex-1 min-w-0">
+          <span className="flex items-center gap-1.5 font-semibold min-w-0">
+            <span className="truncate">{p.employee.name}</span>
+            {locked && <span title={LOCK_TIP} className="shrink-0 inline-flex"><LockGlyph size={11} color="#111418" /><span className="sr-only"> (locked)</span></span>}
+          </span>
+          <span className="block text-xs text-[#4a525d]">{p.sub}</span>
+        </span>
+        <RoleChip role={p.role} />
+      </button>
+      <button
+        type="button"
+        onClick={onToggleLock}
+        disabled={busy}
+        aria-pressed={locked}
+        aria-label={`${locked ? 'Unlock' : 'Lock'} ${p.employee.name}`}
+        title={locked ? `${LOCK_TIP}. Click to unlock.` : 'Lock: Auto-Generate will never change this cell'}
+        className={`shrink-0 flex flex-col items-center justify-center gap-0.5 min-w-[60px] px-2 border-l border-[#e3e6ea] rounded-r-lg text-xs font-semibold disabled:opacity-50 ${
+          locked ? 'bg-[#f1f3f5] text-[#111418]' : 'text-[#3b4450] hover:bg-[#f6f7f9]'
+        }`}
+      >
+        <LockGlyph size={12} color={locked ? '#111418' : '#4a525d'} />
+        {locked ? 'Unlock' : 'Lock'}
+      </button>
+    </div>
   );
 }
 
@@ -195,12 +221,27 @@ export default function DayBoardPage() {
     });
   };
 
+  const toggleLock = (p: BoardPerson) => {
+    const locked = !p.assignment.locked;
+    const name = p.employee.name;
+    run(async () => {
+      try {
+        await patchAssignment(p.assignment.id, { locked });
+        setUndo(u => [...u, { kind: 'lock', assignmentId: p.assignment.id, locked: !locked, label: `${locked ? 'lock' : 'unlock'} ${name}` }]);
+        toast.success(locked ? `${name} locked: Auto-Generate won't change this day` : `${name} unlocked`);
+      } catch (err) {
+        setProblem({ message: `Couldn’t ${locked ? 'lock' : 'unlock'} ${name}: ${err instanceof Error ? err.message : String(err)}` });
+      }
+    });
+  };
+
   const undoLast = () => {
     const step = undo[undo.length - 1];
     if (!step) return;
     run(async () => {
       try {
         if (step.kind === 'move') await patchAssignment(step.assignmentId, { station_id: step.from });
+        else if (step.kind === 'lock') await patchAssignment(step.assignmentId, { locked: step.locked });
         else if (step.kind === 'add') await removeAssignment(step.assignmentId);
         else await placeAssignment({ employee_id: step.employeeId, shift_id: step.shiftId, date, station_id: step.stationId, force: true });
         setUndo(u => u.slice(0, -1));
@@ -324,7 +365,7 @@ export default function DayBoardPage() {
                       </button>
                 )}
                 {col.people.map(p => (
-                  <PersonCard key={p.assignment.id} p={p} selected={isSel(p.employee.id)} onSelect={() => toggleSel({ kind: 'placed', person: p })} />
+                  <PersonCard key={p.assignment.id} p={p} selected={isSel(p.employee.id)} onSelect={() => toggleSel({ kind: 'placed', person: p })} onToggleLock={() => toggleLock(p)} busy={busy} />
                 ))}
                 {col.people.length === 0 && <p className={`m-0 text-xs ${muted}`}>Nobody here.</p>}
                 {col.issues.map(i => <p key={i} className="m-0 text-xs font-semibold text-[#7a4a00]">! {i}</p>)}
@@ -338,7 +379,7 @@ export default function DayBoardPage() {
         <section className={`${warnBox} flex flex-col gap-2`} aria-label="Scheduled without a station">
           <strong>Scheduled on {shiftName} without a station — select one, then choose a station.</strong>
           <div className="grid gap-2" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(230px, 1fr))' }}>
-            {board.unplaced.map(p => <PersonCard key={p.assignment.id} p={p} selected={isSel(p.employee.id)} onSelect={() => toggleSel({ kind: 'placed', person: p })} />)}
+            {board.unplaced.map(p => <PersonCard key={p.assignment.id} p={p} selected={isSel(p.employee.id)} onSelect={() => toggleSel({ kind: 'placed', person: p })} onToggleLock={() => toggleLock(p)} busy={busy} />)}
           </div>
         </section>
       )}

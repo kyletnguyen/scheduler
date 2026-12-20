@@ -804,6 +804,11 @@ export interface GenerateOptions {
    * schedule is planned around them. They are included in the returned assignments.
    */
   fixedAssignments?: Assignment[];
+  /**
+   * People who must stay off on a day (a one-day block, e.g. "Day off" chosen while editing a
+   * draft). No phase schedules them that day; a fixed assignment on that day still wins.
+   */
+  exclusions?: { employee_id: number; date: string }[];
   /** Lab policies; read from the settings table when omitted. */
   settings?: Settings;
 }
@@ -832,6 +837,9 @@ export function generateSchedule(month: string, options: GenerateOptions = {}): 
   })[];
   // Full-day absences (every leave type): never scheduled
   const timeOffSet = new Set(timeOff.filter(isFullDayOff).map(t => `${t.employee_id}-${t.date}`));
+  // One-day exclusions block the day like a full-day absence (for planning only: not hours, not warnings)
+  const excludedSet = new Set((options.exclusions ?? []).map(x => `${x.employee_id}-${x.date}`));
+  for (const k of excludedSet) timeOffSet.add(k);
   // Absences that count toward the weekly target (PTO, sick, jury duty — not LOA)
   const countedLeaveSet = new Set(timeOff.filter(leaveCountsTowardHours).map(t => `${t.employee_id}-${t.date}`));
   // Partial PTO lookup: "empId-date" → true for employees working a partial day
@@ -1095,7 +1103,7 @@ export function generateSchedule(month: string, options: GenerateOptions = {}): 
     for (const dateStr of dates) {
       if (assignedDates.get(emp.id)!.has(dateStr)) continue; // pre-existing (fixed) assignment
       const reqShiftName = requiredShifts.get(dateStr);
-      if (reqShiftName) {
+      if (reqShiftName && !excludedSet.has(`${emp.id}-${dateStr}`)) {
         const reqShift = shifts.find(s => s.name.toLowerCase() === reqShiftName);
         if (reqShift) assign(emp.id, reqShift.id, dateStr);
       }
@@ -3321,6 +3329,11 @@ export function generateSchedule(month: string, options: GenerateOptions = {}): 
     }
   }
 
+
+  // Safety net: nothing generated on an excluded person-day (fixed rows are the caller's choice)
+  if (excludedSet.size) {
+    for (const a of [...result]) if (!isFixed(a) && excludedSet.has(`${a.employee_id}-${a.date}`)) unassign(a);
+  }
 
   // ═══════════════════════════════════════════════════════════════
   // PHASE 4: Warnings — computed from the FINAL assignments (after Phase 3b), with the

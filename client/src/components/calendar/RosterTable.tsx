@@ -6,12 +6,19 @@ import type { MarkerSlot } from '../../utils/monthView';
 import { dayOfWeek } from '../../utils/monthView';
 import { chipStyle, UI_COLORS, type StationDisplay } from '../../utils/stationStyles';
 import { formatDayLabel } from '../../utils/availability';
-import { LockGlyph, ManualTick } from './Chips';
+import { LockGlyph, ManualTick, PinGlyph } from './Chips';
+import type { MixTiles } from '../../utils/mixTiles';
 import { ruleLeftOf, type BandModel, type CellView, type RowModel } from './rosterModel';
 
-export const NAME_W = 176;
-export const DAY_W = 28;
-export const MIX_W = 140;
+/** Name on the first line, hours under it. */
+export const NAME_W = 140;
+/** 26px days keep the whole month on screen at 1280px wide (the mix column may scroll). */
+export const DAY_W = 26;
+/** Name + 31 days + this fit a 1440px window with the sidebar; tiles wrap to a second line when needed. */
+export const MIX_W = 218;
+/** Body row height: day chips, and two lines of mix tiles. */
+const ROW_H = 36;
+const DRAFT_BLUE = '#1f4fd6';
 
 const WEEKEND_BG = '#eef0f3';
 const RULE = '#9aa3ae';
@@ -48,6 +55,8 @@ interface Props {
     onEnd: () => void;
   };
   emptyMessage?: string;
+  /** Draft mode: changed cells are outlined, header says so. */
+  draftMode?: boolean;
 }
 
 export default function RosterTable(p: Props) {
@@ -120,8 +129,8 @@ export default function RosterTable(p: Props) {
                 </th>
               );
             })}
-            <th scope="col" className="bg-[#fafbfc] text-left px-3 text-[12px] font-bold text-gray-700 border-y border-gray-300 border-l border-l-gray-300">
-              Mix vs target
+            <th scope="col" className="bg-[#fafbfc] text-left px-2 text-[12px] font-bold text-gray-700 border-y border-gray-300 border-l border-l-gray-300">
+              Station mix (actual · goal){p.draftMode ? <span className="block font-semibold text-[#163aa3]">in the draft</span> : null}
             </th>
           </tr>
           {/* Coverage band */}
@@ -190,6 +199,7 @@ export default function RosterTable(p: Props) {
                   onActivateCell={p.onActivateCell}
                   onNameClick={p.onNameClick}
                   drag={p.drag}
+                  getStationDisplay={p.getStationDisplay}
                 />
               ))}
             </React.Fragment>
@@ -213,11 +223,11 @@ interface RowProps {
   onActivateCell: (f: FocusCell) => void;
   onNameClick: (empId: number) => void;
   drag: Props['drag'];
+  getStationDisplay: (name: string) => StationDisplay;
 }
 
-const RosterRow = memo(function RosterRow({ row, focusDate, dragOver, onFocusCell, onActivateCell, onNameClick, drag }: RowProps) {
+const RosterRow = memo(function RosterRow({ row, focusDate, dragOver, onFocusCell, onActivateCell, onNameClick, drag, getStationDisplay }: RowProps) {
   const emp = row.employee;
-  const mix = row.mix;
   const draggable = !row.guest;
   return (
     <tr
@@ -231,10 +241,11 @@ const RosterRow = memo(function RosterRow({ row, focusDate, dragOver, onFocusCel
     >
       <th
         scope="row"
-        className={`sticky left-0 z-10 px-3 h-[30px] border-b border-gray-100 border-r border-r-gray-300 text-left font-normal ${row.guest ? 'bg-gray-50' : 'bg-white'} ${draggable ? 'cursor-grab' : ''}`}
+        style={{ height: ROW_H }}
+        className={`sticky left-0 z-10 px-3 border-b border-gray-100 border-r border-r-gray-300 text-left font-normal ${row.guest ? 'bg-gray-50' : 'bg-white'} ${draggable ? 'cursor-grab' : ''}`}
         title={draggable ? `${emp.name} · drag to reorder` : `${emp.name} normally works ${emp.default_shift.toUpperCase()}`}
       >
-        <span className="flex items-center justify-between gap-1.5 whitespace-nowrap">
+        <span className="flex flex-col justify-center whitespace-nowrap leading-tight">
           <span className="flex items-baseline gap-1 min-w-0">
             <button
               type="button"
@@ -245,7 +256,7 @@ const RosterRow = memo(function RosterRow({ row, focusDate, dragOver, onFocusCel
             </button>
             {row.tag && <span className="text-[12px] text-gray-600 shrink-0">{row.tag}</span>}
           </span>
-          <span className="text-[12px] text-gray-700 tabular-nums shrink-0">{row.hours}</span>
+          {row.hours && <span className="text-[12px] text-gray-700 tabular-nums">{row.hours}</span>}
         </span>
       </th>
       {row.cells.map(c => (
@@ -257,25 +268,54 @@ const RosterRow = memo(function RosterRow({ row, focusDate, dragOver, onFocusCel
           onActivate={() => onActivateCell({ empId: emp.id, date: c.date, guest: row.guest })}
         />
       ))}
-      <td
-        className="border-b border-gray-100 border-l border-l-gray-300 px-3 text-[12px] tabular-nums whitespace-nowrap overflow-hidden text-ellipsis"
-        style={{ color: mix?.off ? UI_COLORS.critical.fg : '#3b4450', fontWeight: mix?.off ? 700 : 500 }}
-        title={mix?.sentence}
-      >
-        {mix?.off && <span aria-hidden="true">! </span>}
-        {mix?.text}
-        {mix?.off && <span className="sr-only"> — 10 or more points off target</span>}
+      <td className="border-b border-gray-100 border-l border-l-gray-300 px-2 py-[2px] align-middle">
+        <MixTileList tiles={row.tiles} getStationDisplay={getStationDisplay} />
       </td>
     </tr>
   );
 });
 
+/** Station mix tiles: the grid's colours, % of bench days, goal under each; off-goal tiles outlined red. */
+function MixTileList({ tiles, getStationDisplay }: { tiles: MixTiles | null; getStationDisplay: (name: string) => StationDisplay }) {
+  if (!tiles) return null;
+  if (tiles.tiles.length === 0) {
+    return tiles.note ? <span className="text-[12px] text-[#3b4450]">{tiles.note}</span> : null;
+  }
+  return (
+    <ul className="m-0 p-0 list-none flex flex-wrap gap-x-2 gap-y-1" aria-label={tiles.sentence}>
+      {tiles.tiles.map(t => {
+        const sd = getStationDisplay(t.name);
+        return (
+          <li key={t.station_id} title={t.title} className="flex flex-col items-start leading-none">
+            <span className="inline-flex items-center gap-1 whitespace-nowrap">
+              <span
+                className="inline-flex items-center h-[17px] px-1 rounded text-[12px] font-bold tabular-nums"
+                style={{ ...chipStyle({ bg: sd.bg, fg: sd.fg }), ...(t.off ? { boxShadow: `0 0 0 2px ${UI_COLORS.critical.fg}` } : {}) }}
+              >
+                {t.label}
+              </span>
+              {t.cue && <span className="text-[12px] font-bold tabular-nums" style={{ color: UI_COLORS.critical.fg }}>{t.cue}</span>}
+            </span>
+            <span className="text-[12px] leading-[15px] whitespace-nowrap tabular-nums" style={{ color: t.off ? UI_COLORS.critical.fg : '#3b4450', fontWeight: t.off ? 700 : 500 }}>
+              {t.sub}
+            </span>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
 function Cell({ cell, focused, onFocus, onActivate }: { cell: CellView; focused: boolean; onFocus: () => void; onActivate: () => void }) {
   const { state, swatch } = cell;
+  const mark = cell.draftMark;
   const style: React.CSSProperties = {
     backgroundColor: cell.conflict ? UI_COLORS.critical.bg : cell.weekend ? WEEKEND_BG : undefined,
     borderLeft: cell.ruleLeft ? `2px solid ${RULE}` : `1px solid ${HAIR}`,
+    height: ROW_H,
+    ...(mark ? { boxShadow: `inset 0 0 0 2px ${DRAFT_BLUE}` } : {}),
   };
+  const line1 = mark ? mark.main : state.code;
   const chip: React.CSSProperties | undefined = swatch
     ? cell.conflict
       ? { backgroundColor: UI_COLORS.critical.bg, color: UI_COLORS.critical.fg, boxShadow: `inset 0 0 0 2px ${UI_COLORS.critical.fg}` }
@@ -286,29 +326,38 @@ function Cell({ cell, focused, onFocus, onActivate }: { cell: CellView; focused:
       role="gridcell"
       tabIndex={focused ? 0 : -1}
       data-cell={`${cell.date}`}
+      data-draft={mark?.change}
+      data-pinned={cell.override ? cell.override.kind : undefined}
       aria-label={cell.ariaLabel}
       title={cell.ariaLabel}
       onFocus={onFocus}
       onClick={onActivate}
-      className="relative p-[2px] h-[30px] border-b border-gray-100 cursor-pointer hover:bg-blue-50 focus:outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[#1f4fd6] focus-visible:z-[5]"
+      className="relative p-[2px] border-b border-gray-100 cursor-pointer hover:bg-blue-50 focus:outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[#1f4fd6] focus-visible:z-[5]"
       style={style}
     >
       {swatch && (
         <span
-          className="flex flex-col items-center justify-center w-full h-full rounded text-[12px] font-bold leading-[12px] whitespace-nowrap overflow-hidden"
-          style={{ ...chip, letterSpacing: state.code.length > 2 ? '-0.05em' : undefined }}
+          className="flex flex-col items-center justify-center w-full h-[32px] rounded text-[12px] font-bold leading-[12px] whitespace-nowrap overflow-hidden"
+          style={{ ...chip, letterSpacing: line1.length > 2 ? '-0.06em' : undefined }}
           aria-hidden="true"
         >
-          <span>{state.code}</span>
-          {state.line2 && <span>{state.line2}</span>}
+          <span>{line1}</span>
+          {mark?.was
+            ? <s className="text-[11px] leading-[12px] font-semibold opacity-80" style={{ textDecorationThickness: 1 }}>{mark.was}</s>
+            : !mark && state.line2 && <span>{state.line2}</span>}
         </span>
       )}
       {state.locked && (
-        <span className="absolute bottom-[1px] left-[1px] leading-none" aria-hidden="true">
-          <LockGlyph size={8} color={swatch?.fg ?? '#263241'} />
+        <span className="absolute bottom-[2px] left-[2px] leading-none rounded-sm bg-white/85 p-[1px]" aria-hidden="true">
+          <LockGlyph size={9} color="#111418" />
         </span>
       )}
-      {state.manual && <ManualTick />}
+      {cell.override && (
+        <span className="absolute top-[1px] left-[1px] leading-none" aria-hidden="true">
+          <PinGlyph size={10} color={DRAFT_BLUE} />
+        </span>
+      )}
+      {state.manual && !mark && <ManualTick />}
     </td>
   );
 }

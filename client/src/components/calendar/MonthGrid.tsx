@@ -20,6 +20,15 @@ import HoursSummary from './HoursSummary';
 import { EmployeeDetailModal, LeaveConflictModal } from './SmallModals';
 import { buildRosterModel, LOA_SWATCH, SHIFT_CHIP } from './rosterModel';
 import { useGridEdits } from './useGridEdits';
+import { useDraftMode } from './useDraftMode';
+import GenerateDialog from './GenerateDialog';
+import DraftBar from './DraftBar';
+import DraftCellMenu from './DraftCellMenu';
+import { PinGlyph } from './Chips';
+import {
+  compareDraftToSaved, draftCellOptions, draftKey, draftMarks, draftRowsAsAssignments, draftSummaryText, filterChangedRows, overrideText,
+  type DraftOverride,
+} from '../../utils/draftMode';
 import { bucketWarnings, parseWarning } from '../../utils/warnings';
 import { coverageBand, isFullDayLeave, leaveConflictKeys, type FixSuggestion } from '../../utils/coverage';
 import { buildIssueCards, fixText, type IssueCard } from '../../utils/issueCards';
@@ -27,7 +36,7 @@ import {
   groupRoster, markerSlots, monthDates, gridKey, matchStationCode, stationForCode, keyboardCodes,
   LEAVE_CODE, LEAVE_LABEL, addDays, type ShiftFilter, type ShiftKey,
 } from '../../utils/monthView';
-import { employeeAvailability, stationEligibilityFor, formatDayLabel } from '../../utils/availability';
+import { employeeAvailability, stationEligibility, stationEligibilityFor, formatDayLabel } from '../../utils/availability';
 import type { Shift, ScheduleAssignment, Employee, Station, TimeOffEntry } from '../../types';
 import { buildStationStyleMap, getStationStyle, PALETTE, UI_COLORS, type StationDisplay } from '../../utils/stationStyles';
 import { exportPostedSchedulePdf, exportPersonalSchedulesPdf, postedSheetSpillMonth } from '../../utils/schedulePdf';
@@ -50,14 +59,22 @@ export default function MonthGrid() {
   const qp = searchParams.get('month');
   const month = qp && MONTH_RE.test(qp) ? qp : format(new Date(), 'yyyy-MM');
   const currentDate = useMemo(() => new Date(`${month}-01T00:00:00`), [month]);
-  const setMonth = (d: Date) => setSearchParams({ month: format(d, 'yyyy-MM') }, { replace: true });
   const qc = useQueryClient();
+  const draft = useDraftMode(month);
+  const { undo: draftUndo, discard: draftDiscard } = draft;
+  /** Leaving the month (or the page) with a draft open asks first. */
+  const okToLeaveDraft = useCallback(() => !draft.active || window.confirm('Discard the draft? Nothing in it has been saved.'), [draft.active]);
+  const setMonth = (d: Date) => {
+    if (!okToLeaveDraft()) return;
+    draft.discard();
+    setSearchParams({ month: format(d, 'yyyy-MM') }, { replace: true });
+  };
 
-  const { data: assignments = [] } = useSchedule(month);
+  const { data: savedAssignments = [] } = useSchedule(month);
   const { data: shifts = [] } = useShifts();
   const { data: rawEmployees = [] } = useEmployees();
   const { data: timeOff = [] } = useTimeOff({ month });
-  const { data: warnings = [] } = useWarnings(month);
+  const { data: savedWarnings = [] } = useWarnings(month);
   const { data: stationsData = [] } = useStations();
   const { data: markers = [] } = useMarkers(month);
   const { data: settingsData } = useSettings();
@@ -69,12 +86,58 @@ export default function MonthGrid() {
 
   const employees = useMemo(() => rawEmployees.filter(e => e.is_active !== 0), [rawEmployees]);
   const empById = useMemo(() => new Map(employees.map(e => [e.id, e])), [employees]);
+  const supported = settingsData ? settingsData.supported : true;
   const dates = useMemo(() => monthDates(month), [month]);
   const todayStr = format(new Date(), 'yyyy-MM-dd');
 
   const stationStyleMap = useMemo(() => buildStationStyleMap(stationsData), [stationsData]);
   const getStationDisplay = useCallback((name: string): StationDisplay =>
     stationStyleMap[name] ?? getStationStyle(name, stationsData), [stationStyleMap, stationsData]);
+
+  // ── Draft mode: the grid, coverage, issues and mix show the draft instead of the saved month ──
+  const draftRows = draft.data?.assignments;
+  const inDraft = draft.active;
+  const draftShown = inDraft && !!draftRows;
+  const assignments: ScheduleAssignment[] = useMemo(() => {
+    if (!draftRows) return savedAssignments;
+    const shiftName = new Map(shifts.map(s => [s.id, s.name]));
+    const stationName = new Map(stationsData.map(s => [s.id, s.name]));
+    return draftRowsAsAssignments(draftRows, savedAssignments, {
+      shiftName: id => shiftName.get(id) ?? '',
+      stationName: id => stationName.get(id) ?? null,
+      employeeName: id => empById.get(id)?.name ?? '',
+      employmentType: id => empById.get(id)?.employment_type ?? 'full-time',
+    });
+  }, [draftRows, savedAssignments, shifts, stationsData, empById]);
+  const warnings = draft.data ? draft.data.warnings : savedWarnings;
+  const codeOfRow = useCallback((r: { shift_id: number; station_id?: number | null }) => {
+    const st = r.station_id != null ? stationsData.find(s => s.id === r.station_id) : undefined;
+    if (st) return getStationDisplay(st.name).code;
+    const sh = shifts.find(s => s.id === r.shift_id)?.name ?? '';
+    return SHIFT_CHIP[sh]?.code ?? sh;
+  }, [stationsData, shifts, getStationDisplay]);
+  const marks = useMemo(() => (draftRows ? draftMarks(savedAssignments, draftRows, codeOfRow, month) : null), [draftRows, savedAssignments, codeOfRow, month]);
+  const overrideMap = useMemo(() => new Map(draft.overrides.map(o => [draftKey(o.employee_id, o.date), o])), [draft.overrides]);
+  const editedPeople = useMemo(() => new Set(draft.overrides.map(o => o.employee_id)), [draft.overrides]);
+  const savedIndex = useMemo(() => new Map(savedAssignments.map(a => [`${a.employee_id}|${a.date}`, a])), [savedAssignments]);
+  const [onlyChanged, setOnlyChanged] = useState(false);
+  const [generateOpen, setGenerateOpen] = useState(false);
+  const [draftMenu, setDraftMenu] = useState<FocusCell | null>(null);
+
+  // After an edit the whole draft is planned again; say how many other cells moved with it.
+  const lastDraft = useRef<typeof draftRows>(undefined);
+  const editedCell = useRef<string | null>(null);
+  useEffect(() => {
+    const prev = lastDraft.current;
+    lastDraft.current = draftRows;
+    const key = editedCell.current;
+    if (!draftRows || !prev || prev === draftRows || !key) return;
+    editedCell.current = null;
+    const other = (r: { employee_id: number; date: string }) => draftKey(r.employee_id, r.date) !== key;
+    const d = compareDraftToSaved(prev.filter(other), draftRows.filter(other), month);
+    const n = d.missing + d.extra + d.differ;
+    toast(n ? `Re-planned around your change: ${n} other cell${n === 1 ? '' : 's'} changed.` : 'Re-planned around your change: nothing else changed.');
+  }, [draftRows, month]);
 
   // ── Shift filter (default AM), remembered between visits ──
   const [shiftFilter, setShiftFilterState] = useState<ShiftFilter>(() => {
@@ -108,8 +171,13 @@ export default function MonthGrid() {
   const bands = useMemo(() => groupRoster(employees, shiftFilter, { customOrder, guestIds }), [employees, shiftFilter, customOrder, guestIds]);
   const model = useMemo(() => buildRosterModel({
     bands, dates, assignments, timeOff, shifts, stations: stationsData, getStationDisplay, visibleShiftNames,
-  }), [bands, dates, assignments, timeOff, shifts, stationsData, getStationDisplay, visibleShiftNames]);
-  const flatRows = useMemo(() => model.flatMap(b => b.rows), [model]);
+    draft: marks ? { marks: marks.marks, overrides: overrideMap } : undefined,
+  }), [bands, dates, assignments, timeOff, shifts, stationsData, getStationDisplay, visibleShiftNames, marks, overrideMap]);
+  const shownBands = useMemo(
+    () => (marks && onlyChanged ? filterChangedRows(model, marks.people, editedPeople) : model),
+    [model, marks, onlyChanged, editedPeople],
+  );
+  const flatRows = useMemo(() => shownBands.flatMap(b => b.rows), [shownBands]);
 
   const slots = useMemo(() => markerSlots(dates, markers), [dates, markers]);
   const coverage = useMemo(() => coverageBand({
@@ -125,7 +193,9 @@ export default function MonthGrid() {
     a.station_name ? getStationDisplay(a.station_name).code : SHIFT_CHIP[a.shift_name]?.code ?? a.shift_name, [getStationDisplay]);
 
   // ── Issue cards ──
-  const mixRows = useMemo(() => model.flatMap(b => b.rows).filter(r => !r.guest && r.mix).map(r => ({ name: r.employee.name, result: r.mix! })), [model]);
+  // The issue card flags the same people as the column's tiles
+  const mixRows = useMemo(() => model.flatMap(b => b.rows).filter(r => !r.guest && r.mix)
+    .map(r => ({ name: r.employee.name, result: { ...r.mix!, off: r.tiles?.off ?? r.mix!.off } })), [model]);
   const cards = useMemo(() => buildIssueCards({
     warnings, filter: shiftFilter, stations: stationsData, people: employees,
     codeOf: name => getStationDisplay(name).code,
@@ -157,7 +227,7 @@ export default function MonthGrid() {
   const [employeeDetail, setEmployeeDetail] = useState<number | null>(null);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
-  const modalOpen = !!(actionsModal || assignModal || conflictModal || dayModal || employeeDetail !== null || editingStation);
+  const modalOpen = !!(actionsModal || assignModal || conflictModal || dayModal || employeeDetail !== null || editingStation || generateOpen || draftMenu);
 
   // ── Focus (roving tabindex) ──
   const [focus, setFocus] = useState<FocusCell | null>(null);
@@ -181,6 +251,7 @@ export default function MonthGrid() {
     setFocus(f);
     const emp = empById.get(f.empId);
     if (!emp) return;
+    if (draftShown) { setDraftMenu(f); return; }
     const a = assignmentIndex.get(`${emp.id}|${f.date}`);
     const t = timeOffIndex.get(`${emp.id}|${f.date}`);
     if (a && isLeaveConflict(a)) { setConflictModal({ assignment: a, employee: emp }); return; }
@@ -191,13 +262,32 @@ export default function MonthGrid() {
     }
     const shift = homeShiftFor(emp, f.guest);
     if (shift) setAssignModal({ date: f.date, shift, employee: emp });
-  }, [empById, assignmentIndex, timeOffIndex, isLeaveConflict, homeShiftFor]);
+  }, [empById, assignmentIndex, timeOffIndex, isLeaveConflict, homeShiftFor, draftShown]);
+
+  // ── Draft edits: every choice is a pin (this person, this station, this day) or a day off ──
+  const draftPin = (emp: Employee, date: string, stationId: number, guest: boolean, shiftId?: number) => {
+    const shift = shiftId ?? assignmentIndex.get(`${emp.id}|${date}`)?.shift_id ?? homeShiftFor(emp, guest)?.id;
+    if (!shift) return;
+    editedCell.current = draftKey(emp.id, date);
+    draft.edit({ kind: 'pin', employee_id: emp.id, date, station_id: stationId, shift_id: shift });
+  };
+  const draftOff = (emp: Employee, date: string) => {
+    editedCell.current = draftKey(emp.id, date);
+    draft.edit({ kind: 'off', employee_id: emp.id, date });
+  };
+  /** Locked or on leave: the draft can't change this cell (says why). */
+  const draftBlocked = (emp: Employee, date: string): boolean => {
+    const s = savedIndex.get(`${emp.id}|${date}`);
+    if (s?.locked) { toast(`${emp.name}'s ${formatDayLabel(date)} is locked: Auto-Generate never changes it.`); return true; }
+    return false;
+  };
 
   // ── Edits ──
   const whatOf = (a: ScheduleAssignment) => `${a.shift_name}${a.station_name ? ` ${codeOfAssignment(a)}` : ''}`;
   const removeAssignment = (a: ScheduleAssignment, emp: Employee) => {
     setActionsModal(null);
     setConflictModal(null);
+    if (draftShown) { if (!draftBlocked(emp, a.date)) draftOff(emp, a.date); return; }
     void edits.remove(emp, a, whatOf(a));
   };
 
@@ -212,6 +302,13 @@ export default function MonthGrid() {
     const elig = stationEligibilityFor(emp, stationsData, station.id);
     if (!elig?.eligible) {
       toast.error(`${emp.name} can't work ${station.name}${elig ? ` (${elig.reasons.join(', ')})` : ''}.`);
+      return;
+    }
+    if (draftShown) {
+      if (draftBlocked(emp, f.date)) return;
+      if (t && isFullDayLeave(t)) { toast.error(`${emp.name} is on ${leaveName(t)} ${day}.`); return; }
+      if (a?.station_id === station.id) { toast(`${emp.name} is already on ${code} ${day} in the draft.`); return; }
+      draftPin(emp, f.date, station.id, f.guest);
       return;
     }
     if (a) {
@@ -265,14 +362,16 @@ export default function MonthGrid() {
       case 'home': moveFocus(at(rowIdx, 0)); break;
       case 'end': moveFocus(at(rowIdx, dates.length - 1)); break;
       case 'open': activateCell(f); break;
-      case 'undo': edits.undo(); break;
+      case 'undo': if (draftShown) draft.undo(); else edits.undo(); break;
       case 'escape': break;
       case 'lock':
-        if (!emp || !a) toast('Nothing to lock — this day is empty.');
+        if (draftShown) toast('Lock cells after you accept or discard the draft (locking changes the saved schedule).');
+        else if (!emp || !a) toast('Nothing to lock — this day is empty.');
         else void edits.setLocked(emp, a, !a.locked);
         break;
       case 'delete':
         if (!emp || !a) break;
+        if (draftShown) { if (!draftBlocked(emp, a.date)) draftOff(emp, a.date); break; }
         if (a.locked) toast(`${emp.name}'s ${formatDayLabel(a.date)} is locked. Press L to unlock it first.`);
         else void edits.remove(emp, a, whatOf(a));
         break;
@@ -305,11 +404,27 @@ export default function MonthGrid() {
       const t = e.target as HTMLElement | null;
       if (t && (t.closest('input, textarea, select, [contenteditable="true"]') || t.closest('td[data-cell]'))) return;
       e.preventDefault();
-      edits.undo();
+      if (draftShown) draftUndo(); else edits.undo();
     };
     window.addEventListener('keydown', h);
     return () => window.removeEventListener('keydown', h);
-  }, [edits, modalOpen]);
+  }, [edits, modalOpen, draftShown, draftUndo]);
+
+  // Links away from the schedule (sidebar, issue links) ask before dropping an open draft.
+  useEffect(() => {
+    if (!inDraft) return;
+    const h = (e: MouseEvent) => {
+      const link = (e.target as HTMLElement | null)?.closest?.('a[href]') as HTMLAnchorElement | null;
+      if (!link || link.target === '_blank') return;
+      const url = new URL(link.href, window.location.href);
+      if (url.origin !== window.location.origin) return;
+      if (url.pathname === '/' && (url.searchParams.get('month') ?? month) === month) return;
+      if (!window.confirm('Discard the draft? Nothing in it has been saved.')) { e.preventDefault(); e.stopPropagation(); return; }
+      draftDiscard();
+    };
+    document.addEventListener('click', h, true);
+    return () => document.removeEventListener('click', h, true);
+  }, [inDraft, month, draftDiscard]);
 
   // ── Fixes from the issue cards ──
   const applyFix = (card: IssueCard, fix: FixSuggestion) => {
@@ -318,6 +433,16 @@ export default function MonthGrid() {
     const shift = bandShiftRow;
     if (!card.date || !shift) return;
     const date = card.date;
+    if (draftShown) {
+      // In a draft the fix becomes pins, and the draft is re-planned around them
+      editedCell.current = fix.moves[0] ? draftKey(fix.moves[0].employee_id, date) : null;
+      draft.editMany(fix.moves.map((m): DraftOverride => ({
+        kind: 'pin', employee_id: m.employee_id, date, station_id: m.to_station_id,
+        shift_id: assignmentIndex.get(`${m.employee_id}|${date}`)?.shift_id ?? shift.id,
+      })));
+      toast(`Added to the draft: ${label}`);
+      return;
+    }
     void edits.applySteps(label, fix.moves.map(m => ({
       run: async () => {
         if (m.assignment_id !== undefined) {
@@ -416,21 +541,23 @@ export default function MonthGrid() {
     if (used.has('conflict')) items.push({ key: 'conflict', code: 'PTO', label: `On leave but still scheduled (${leaveConflicts.size})`, swatch: { bg: UI_COLORS.critical.bg, fg: UI_COLORS.critical.fg }, chipStyle: { boxShadow: `inset 0 0 0 2px ${UI_COLORS.critical.fg}` } });
     if (used.has('half')) items.push({ key: 'half', code: '½', label: 'Partial day off', swatch: PALETTE.pto });
     if (used.has('off')) items.push({ key: 'off', code: 'OFF', label: 'Day off', swatch: PALETTE.off });
-    if (used.has('lock')) items.push({ key: 'lock', code: <MarkerLegendCode kind="lock" />, label: 'Locked (kept when regenerating)', swatch: { bg: '#ffffff', fg: '#263241', border: '#d5d9df' } });
+    if (used.has('lock')) items.push({ key: 'lock', code: <MarkerLegendCode kind="lock" />, label: 'Locked: Auto-Generate never changes this cell', swatch: { bg: '#ffffff', fg: '#263241', border: '#d5d9df' } });
+    if (marks && marks.changes > 0) items.push({ key: 'draft', code: 'C', label: 'Changed in the draft (old code struck through)', swatch: { bg: '#ffffff', fg: '#263241', border: '#1f4fd6' }, chipStyle: { boxShadow: 'inset 0 0 0 2px #1f4fd6' } });
+    if (overrideMap.size > 0) items.push({ key: 'pin', code: <PinGlyph size={11} color="#1f4fd6" />, label: 'Decided by you in the draft (pinned)', swatch: { bg: '#ffffff', fg: '#263241', border: '#d5d9df' } });
     if (used.has('manual')) items.push({ key: 'manual', code: <MarkerLegendCode kind="manual" />, label: 'Edited by hand', swatch: { bg: '#ffffff', fg: '#263241', border: '#d5d9df' } });
     if (slots.some(s => s.attest)) items.push({ key: 'att', code: 'ATT', label: 'Attest weekend', swatch: { bg: '#dfe3f6', fg: '#2c3a8c' } });
     if (slots.some(s => s.flag)) items.push({ key: 'flag', code: '⚑', label: 'Flag', swatch: { bg: '#ffffff', fg: '#1f7a3a', border: '#d5d9df' } });
     if (slots.some(s => s.holiday)) items.push({ key: 'hol', code: '✱', label: 'Holiday', swatch: { bg: '#ffffff', fg: '#2c3a8c', border: '#d5d9df' } });
     items.push({ key: 'wknd', code: '', label: 'Weekend', swatch: { bg: '#eef0f3', fg: '#263241', border: '#b8bec8' } });
     return items;
-  }, [model, stationsData, getStationDisplay, leaveConflicts, slots]);
+  }, [model, stationsData, getStationDisplay, leaveConflicts, slots, marks, overrideMap]);
 
   // ── PDF exports ──
   const runExport = async (kind: 'posted' | 'personal') => {
     setExportMenuOpen(false);
     setExporting(true);
     try {
-      let allAssignments: ScheduleAssignment[] = assignments;
+      let allAssignments: ScheduleAssignment[] = savedAssignments;
       let allTimeOff: TimeOffEntry[] = timeOff;
       const spill = kind === 'posted' ? postedSheetSpillMonth(currentDate) : null;
       if (spill) {
@@ -439,7 +566,7 @@ export default function MonthGrid() {
             qc.fetchQuery({ queryKey: ['schedule', spill], queryFn: () => fetchSchedule(spill) }),
             fetchTimeOff({ month: spill }),
           ]);
-          allAssignments = [...assignments, ...na];
+          allAssignments = [...savedAssignments, ...na];
           allTimeOff = [...timeOff, ...nt];
         } catch { /* next month unavailable — those days print blank */ }
       }
@@ -458,7 +585,7 @@ export default function MonthGrid() {
   const filterLabel = SHIFT_FILTERS.find(f => f.value === shiftFilter)?.label ?? '';
   const statusTone = counts.critical > 0 ? UI_COLORS.critical : reviewCount > 0 ? UI_COLORS.warning : { bg: '#e7f5ec', fg: '#18502a' };
   const statusText = [
-    latestPost ? `Posted v${latestPost.version}` : 'Draft · not posted',
+    latestPost ? `Posted v${latestPost.version}` : 'Not posted yet',
     counts.critical > 0 ? `${counts.critical} critical` : null,
     reviewCount > 0 ? `${reviewCount} to review` : null,
     counts.critical === 0 && reviewCount === 0 && assignments.length > 0 ? 'no issues' : null,
@@ -489,12 +616,15 @@ export default function MonthGrid() {
           </span>
         </div>
         <div className="flex items-center gap-2 flex-wrap">
-          <Link
-            to={`/review?month=${month}`}
-            className="inline-flex items-center px-4 min-h-[44px] rounded-lg border border-gray-300 bg-white text-sm font-semibold text-gray-900 hover:bg-gray-50"
+          <button
+            type="button"
+            onClick={() => setGenerateOpen(true)}
+            disabled={inDraft}
+            title={inDraft ? 'A draft is open: accept or discard it first' : undefined}
+            className="inline-flex items-center px-4 min-h-[44px] rounded-lg border border-gray-300 bg-white text-sm font-semibold text-gray-900 hover:bg-gray-50 disabled:opacity-50"
           >
             Auto-Generate…
-          </Link>
+          </button>
           <div className="relative">
             <button
               onClick={() => setExportMenuOpen(o => !o)}
@@ -532,6 +662,25 @@ export default function MonthGrid() {
         </div>
       </div>
 
+      {inDraft && (
+        <DraftBar
+          summary={marks ? draftSummaryText(marks) : 'building…'}
+          modeText={draft.base?.clear ? 'Replace the whole month' : draft.base?.from ? `Replace from ${formatDayLabel(draft.base.from)}` : 'Fill gaps only'}
+          edits={draft.overrides.length}
+          onlyChanged={onlyChanged}
+          updating={draft.updating}
+          accepting={draft.accepting}
+          onToggleOnlyChanged={setOnlyChanged}
+          onUndo={draft.undo}
+          onDiscard={() => { draft.discard(); toast('Draft discarded. Nothing was changed.'); }}
+          onAccept={() => {
+            const n = marks?.changes ?? 0;
+            void draft.accept().then(ok => { if (ok) toast.success(`Draft accepted: ${n} change${n === 1 ? '' : 's'} saved.`, { duration: 6000 }); });
+          }}
+        />
+      )}
+      {draft.loading && <p className="text-[14px] text-gray-700 mb-2" aria-live="polite">Building the draft…</p>}
+
       <IssuesStrip
         cards={cards}
         busy={edits.busy}
@@ -545,7 +694,9 @@ export default function MonthGrid() {
       />
 
       <p id="roster-keys-help" className="text-[12px] text-gray-600 mb-1.5">
-        Keyboard: arrows move · Enter opens · type a station code ({codes.join(', ')}) to assign or move · L locks · Delete removes · Ctrl+Z undoes
+        {draftShown
+          ? <>Draft keyboard: arrows move · Enter opens · type a station code ({codes.join(', ')}) to move or assign · Delete = day off · Ctrl+Z undoes your last draft change</>
+          : <>Keyboard: arrows move · Enter opens · type a station code ({codes.join(', ')}) to assign or move · L locks · Delete removes · Ctrl+Z undoes</>}
       </p>
       <div ref={tableWrap}>
         <RosterTable
@@ -554,8 +705,9 @@ export default function MonthGrid() {
           todayStr={todayStr}
           markers={slots}
           coverage={coverage}
-          coverageLabel={`Coverage · ${SHIFT_NAME[bandShift]}`}
-          bands={model}
+          coverageLabel={`${draftShown ? 'Draft coverage' : 'Coverage'} · ${SHIFT_NAME[bandShift]}`}
+          bands={shownBands}
+          draftMode={draftShown}
           focus={focus}
           getStationDisplay={getStationDisplay}
           onFocusCell={setFocus}
@@ -564,7 +716,7 @@ export default function MonthGrid() {
           onDateClick={d => setDayModal({ date: d, shift: SHIFT_NAME[bandShift] })}
           onNameClick={setEmployeeDetail}
           drag={drag}
-          emptyMessage={employees.length === 0 ? 'No employees yet. Add some on the Employees page first.' : `No one has ${filterLabel} as their home shift.`}
+          emptyMessage={employees.length === 0 ? 'No employees yet. Add some on the Employees page first.' : marks && onlyChanged ? 'Nothing changes for this shift in the draft.' : `No one has ${filterLabel} as their home shift.`}
         />
       </div>
 
@@ -625,6 +777,61 @@ export default function MonthGrid() {
               });
             }}
             onRemove={() => { removeAssignment(a, emp); returnFocus(); }}
+            onToggleLock={() => { void edits.setLocked(emp, a, !a.locked); close(); }}
+            onClose={close}
+          />
+        );
+      })()}
+
+      {generateOpen && (
+        <GenerateDialog
+          month={month}
+          monthLabel={monthLabel}
+          monthStart={dates[0]}
+          monthEnd={dates[dates.length - 1]}
+          defaultFrom={todayStr.startsWith(month) ? todayStr : dates[0]}
+          supported={supported}
+          onPreview={b => { setGenerateOpen(false); setOnlyChanged(false); draft.start(b); }}
+          onClose={() => setGenerateOpen(false)}
+        />
+      )}
+
+      {draftMenu && draftShown && (() => {
+        const f = draftMenu;
+        const emp = empById.get(f.empId);
+        if (!emp) return null;
+        const k = `${emp.id}|${f.date}`;
+        const saved = savedIndex.get(k);
+        const now = assignmentIndex.get(k);
+        const t = timeOffIndex.get(k);
+        const override = overrideMap.get(k);
+        const options = draftCellOptions({
+          saved, draft: now, savedCode: saved ? codeOfAssignment(saved) : undefined,
+          onLeave: !!t && isFullDayLeave(t), override,
+        });
+        const where = (a?: ScheduleAssignment) => (a ? `${a.station_name ?? 'no station'}${a.shift_name !== 'AM' ? ` (${a.shift_name})` : ''}` : 'off');
+        const av = !now ? employeeAvailability(emp, f.date, timeOff, assignments, { stations: stationsData }) : null;
+        const close = () => { setDraftMenu(null); returnFocus(); };
+        return (
+          <DraftCellMenu
+            employee={emp}
+            dayLabel={formatDayLabel(f.date)}
+            options={options}
+            draftText={now ? where(now) : 'day off'}
+            savedText={where(saved)}
+            draftStationId={now?.station_id ?? null}
+            eligibility={stationEligibility(emp, stationsData).sort((x, y) => Number(y.eligible) - Number(x.eligible))}
+            availabilityNote={av && !av.available ? av.reasons.join(', ') : null}
+            overrideText={override ? overrideText(override, id => getStationDisplay(stationsData.find(s => s.id === id)?.name ?? '').code) : null}
+            getStationDisplay={getStationDisplay}
+            onKeepCurrent={() => {
+              if (options.keepCurrent?.override === 'pin' && saved?.station_id != null) draftPin(emp, f.date, saved.station_id, f.guest, saved.shift_id);
+              else draftOff(emp, f.date);
+              close();
+            }}
+            onPin={stationId => { draftPin(emp, f.date, stationId, f.guest); close(); }}
+            onOff={() => { draftOff(emp, f.date); close(); }}
+            onRemovePin={() => { editedCell.current = k; draft.unpin(emp.id, f.date); close(); }}
             onClose={close}
           />
         );

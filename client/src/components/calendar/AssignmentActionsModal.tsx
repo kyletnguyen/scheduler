@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import type { ScheduleAssignment, Station, Employee } from '../../types';
 import type { StationDisplay } from '../../utils/stationStyles';
+import { LockGlyph } from './Chips';
 
 interface Props {
   assignment: ScheduleAssignment;
@@ -11,6 +12,8 @@ interface Props {
   onChangeStation: (stationId: number | null) => void;
   onSwap: (otherAssignmentId: number) => void;
   onRemove: () => void;
+  /** Lock / unlock the cell (Auto-Generate never changes a locked cell). */
+  onToggleLock: () => void;
   onClose: () => void;
 }
 
@@ -40,8 +43,10 @@ export default function AssignmentActionsModal({
   onChangeStation,
   onSwap,
   onRemove,
+  onToggleLock,
   onClose,
 }: Props) {
+  const locked = assignment.locked === 1;
   const [mode, setMode] = useState<Mode>('menu');
   const panelRef = useRef<HTMLDivElement>(null);
 
@@ -81,6 +86,11 @@ export default function AssignmentActionsModal({
             )}
             <h3 className="text-sm font-semibold text-gray-800">{employee.name}</h3>
             <RolePill role={employee.role} />
+            {locked && (
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-xs font-bold border border-gray-300 bg-gray-50 text-gray-800" title="Locked: Auto-Generate never changes this cell">
+                <LockGlyph size={9} color="#111418" /> Locked
+              </span>
+            )}
           </div>
           <p className="text-xs text-gray-500">
             {assignment.shift_name} · {assignment.date}
@@ -92,6 +102,18 @@ export default function AssignmentActionsModal({
         <div className="flex-1 overflow-y-auto p-4">
           {mode === 'menu' && (
             <div className="space-y-2">
+              <button
+                onClick={onToggleLock}
+                className="w-full text-left px-3 py-2.5 rounded-lg border border-gray-200 hover:border-blue-400 hover:bg-blue-50 transition-colors flex items-start gap-2.5"
+              >
+                <span className="mt-1"><LockGlyph size={11} color="#111418" /></span>
+                <span>
+                  <span className="block text-sm font-medium text-gray-800">{locked ? 'Unlock' : 'Lock this cell'}</span>
+                  <span className="block text-xs text-gray-600">
+                    {locked ? 'Auto-Generate may change this cell again.' : 'Auto-Generate never changes a locked cell. (Shortcut: L)'}
+                  </span>
+                </span>
+              </button>
               <button
                 onClick={() => setMode('station')}
                 className="w-full text-left px-3 py-2.5 rounded-lg border border-gray-200 hover:border-blue-400 hover:bg-blue-50 transition-colors"
