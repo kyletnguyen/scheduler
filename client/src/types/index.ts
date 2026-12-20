@@ -130,3 +130,61 @@ export interface DayMarker {
   kind: MarkerKind;
   label: string | null;
 }
+
+// ─── Month view + Generate & review (v2.2) ───
+
+export type AssignmentActivity = 'work' | 'training' | 'orientation';
+export type AssignmentSource = 'generated' | 'manual';
+export type LeaveType = 'pto' | 'sick' | 'loa' | 'jury';
+
+/** v2.2 fields on GET /api/schedule rows (optional: older servers don't send them). */
+export interface ScheduleAssignment {
+  locked?: 0 | 1;
+  source?: AssignmentSource;
+  activity?: AssignmentActivity;
+}
+
+/** v2.2 field on GET /api/time-off rows (optional: older servers don't send it). */
+export interface TimeOffEntry {
+  leave_type?: LeaveType;
+}
+
+export interface ScheduleSettings {
+  mlt_alone_weekend_hema_chem: boolean;
+  supervisor_weekend_rotation: unknown;
+  attest_pattern: unknown;
+  holidays: unknown;
+  week_start: string;
+}
+
+export interface GenerateRequest {
+  month: string;
+  clear?: boolean;
+  /** Replace from this date (yyyy-MM-dd) on; earlier days are kept. */
+  from?: string;
+  dryRun?: boolean;
+}
+
+export interface DraftAssignment {
+  employee_id: number;
+  shift_id: number;
+  date: string;
+  station_id: number | null;
+  /** An existing assignment the generator kept as it was (locked, manual, or before `from`). */
+  kept: boolean;
+}
+
+export interface DraftSummary {
+  total: number;
+  kept: number;
+  added: number;
+  changed: number;
+  removed: number;
+}
+
+export interface DraftResult {
+  dryRun: true;
+  assignments: DraftAssignment[];
+  warnings: string[];
+  summary: DraftSummary;
+}
