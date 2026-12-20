@@ -12,7 +12,7 @@ import { describe, it, before } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   createHarness, hardRuleViolations, backToBackWeekends, preferenceReport,
-  stationAgreement, uncoveredShifts, monthDates, dow, nextMonth, addDays,
+  stationAgreement, uncoveredShifts, monthDates, dow, nextMonth, addDays, checks,
   type Harness, type Ctx, type Assignment,
 } from './harness.js';
 
@@ -104,17 +104,34 @@ describe('lab rules (AM)', () => {
     assert.equal(bad.length, 0, bad.join(', '));
   });
 
-  it('weekends: an MLT is never alone at a bench', { todo: 'policy question for the lab: Hema/Chem are exempt on weekends ("MLT floats"), so an MLT can be alone there' }, () => {
+  // Lone weekend MLTs at a bench, over generated months
+  const loneWeekendMLTs = (g: (m: string) => Assignment[]) => {
     const bad: string[] = [];
     for (const m of MONTHS) for (const d of monthDates(m).filter(isWeekend)) {
-      const day = amDay(m, d);
+      const day = g(m).filter(a => a.date === d && a.shift_id === amId());
       for (const st of ctx.stations.filter(s => s.id !== ctx.adminStationId)) {
         const here = day.filter(a => a.station_id === st.id);
         if (here.some(a => roleOf(a.employee_id) === 'mlt') && !here.some(a => roleOf(a.employee_id) !== 'mlt'))
           bad.push(`${d} ${st.abbr}`);
       }
     }
+    return bad;
+  };
+
+  it('weekends: an MLT is never alone at a bench', { todo: 'lab policy mlt_alone_weekend_hema_chem = "allowed" (the default): Hema/Chem are exempt on weekends ("MLT floats"), so an MLT can be alone there' }, () => {
+    const bad = loneWeekendMLTs(m => gen.get(m)!);
     assert.equal(bad.length, 0, bad.join(', '));
+  });
+
+  it('weekends: an MLT is never alone at a bench (policy: not allowed)', () => {
+    h.db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('mlt_alone_weekend_hema_chem', '\"not_allowed\"')").run();
+    try {
+      const strict = new Map(MONTHS.map(m => [m, h.generate(m).assignments]));
+      const bad = loneWeekendMLTs(m => strict.get(m)!);
+      assert.equal(bad.length, 0, bad.join(', '));
+    } finally {
+      h.db.prepare("DELETE FROM settings WHERE key = 'mlt_alone_weekend_hema_chem'").run();
+    }
   });
 
   it('Micro has at least one person every weekday AM', () => {
@@ -179,6 +196,12 @@ describe('lab rules (AM)', () => {
       }
     }
     assert.equal(bad.length, 0, bad.slice(0, 10).join(', '));
+  });
+
+  it('full- and part-time staff take a swing day off before and after each worked weekend', () => {
+    const settings = { mlt_alone_weekend_hema_chem: 'allowed', supervisor_weekend_rotation: 'every_nth' };
+    const v = MONTHS.flatMap(m => checks.swingDaysOff({ month: m, ctx, assignments: gen.get(m)!, adjacent: [], settings }));
+    assert.equal(v.length, 0, v.slice(0, 10).map(x => x.detail).join('\n'));
   });
 
   it('full-time staff work 5 days in every full Sun–Sat week, counting PTO as a day', () => {

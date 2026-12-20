@@ -19,6 +19,7 @@
  */
 import type { Database } from 'better-sqlite3';
 import crypto from 'crypto';
+import { effectiveMarkers } from './settings.js';
 
 // ─── Types ───
 
@@ -201,9 +202,8 @@ export function snapshotMonth(db: Database, month: string): MonthSnapshot {
     ORDER BY employee_id, date
   `).all(month) as SnapTimeOff[];
 
-  const markers = db.prepare(`
-    SELECT date, kind, label FROM day_markers WHERE substr(date, 1, 7) = ? ORDER BY date, kind
-  `).all(month) as SnapMarker[];
+  // Stored markers, or the ones synthesized from settings when the month has none
+  const markers: SnapMarker[] = effectiveMarkers(db, month).map(({ date, kind, label }) => ({ date, kind, label }));
 
   return { month, taken_at: new Date().toISOString(), assignments, timeOff, markers };
 }

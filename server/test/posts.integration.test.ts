@@ -357,6 +357,13 @@ describe('Outlook drafts (.eml)', () => {
 });
 
 describe('day markers', () => {
+  // v2.2: a month with no stored markers gets ATTEST/holiday markers synthesized from the
+  // settings (covered in settings.integration). These tests are about stored markers only.
+  before(async () => {
+    assert.equal((await api('PUT', '/api/settings', { key: 'attest_pattern', value: 'none' })).status, 200);
+    assert.equal((await api('PUT', '/api/settings', { key: 'holidays', value: [] })).status, 200);
+  });
+
   it('round-trips a month of markers and replaces on PUT', async () => {
     const markers = [
       { date: '2026-12-05', kind: 'attest', label: 'ATTEST' },
