@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { NavLink } from 'react-router-dom';
 import toast from 'react-hot-toast';
+import { UpdateStatus } from './UpdateStatus';
 
 const links = [
   { to: '/', label: 'Schedule' },
@@ -49,6 +50,9 @@ export default function Sidebar() {
             {link.label}
           </NavLink>
         ))}
+      </div>
+      <div className="border-t border-gray-700 pt-3 mt-3">
+        <UpdateStatus />
       </div>
       <div className="border-t border-gray-700 pt-3 mt-3">
         {!confirming ? (

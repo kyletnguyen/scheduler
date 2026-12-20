@@ -98,4 +98,13 @@ copyDir(path.join(ROOT, 'server', 'src', 'db', 'migrations'), migrationsOut);
 const clientDistOut = path.join(OUT, 'client', 'dist');
 copyDir(path.join(ROOT, 'client', 'dist'), clientDistOut);
 
+// Step 5: Bundle electron-updater (Check for updates) into one file; 'electron' stays external
+console.log('Bundling electron-updater...');
+const updaterEntry = require.resolve('electron-updater', { paths: [ROOT] });
+fs.mkdirSync(path.join(OUT, 'updater'), { recursive: true });
+execSync(
+  `"${esbuildBin}" "${updaterEntry}" --bundle --platform=node --format=cjs --outfile=electron-deps/updater/index.cjs --external:electron`,
+  { cwd: ROOT, stdio: 'inherit' }
+);
+
 console.log('Done! Electron package prepared at electron-deps/');

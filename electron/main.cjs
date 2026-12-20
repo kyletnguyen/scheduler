@@ -1,6 +1,7 @@
 const { app, BrowserWindow } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const { setupUpdater } = require('./updater.cjs');
 
 let mainWindow;
 let server;
@@ -73,6 +74,8 @@ function createWindow() {
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
+      // Only exposes window.labUpdates (check / install updates)
+      preload: path.join(__dirname, 'preload.cjs'),
     },
   });
 
@@ -88,6 +91,12 @@ app.on('ready', async () => {
   try {
     await startServer();
     createWindow();
+    setupUpdater({
+      app,
+      // Packaged: electron-updater is bundled into app-resources/updater by scripts/prepare-electron.cjs
+      loadAutoUpdater: () => require(path.join(process.resourcesPath, 'app-resources', 'updater', 'index.cjs')).autoUpdater,
+      beforeInstall: () => { if (server) server.close(); },
+    });
   } catch (err) {
     console.error('Failed to start:', err);
     app.quit();

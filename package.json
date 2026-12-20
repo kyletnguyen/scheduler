@@ -16,8 +16,8 @@
     "electron:deps": "node scripts/prepare-electron.cjs",
     "electron:rebuild-deps": "npx @electron/rebuild --module-dir electron-deps/node_modules/better-sqlite3",
     "electron:dev": "npm run build:all && electron .",
-    "electron:build": "npm run build:all && npm run electron:deps && npm run electron:rebuild-deps && electron-builder --win",
-    "electron:build:mac": "npm run build:all && npm run electron:deps && npm run electron:rebuild-deps && electron-builder --mac"
+    "electron:build": "npm run build:all && npm run electron:deps && npm run electron:rebuild-deps && electron-builder --win --publish never",
+    "electron:build:mac": "npm run build:all && npm run electron:deps && npm run electron:rebuild-deps && electron-builder --mac --publish never"
   },
   "build": {
     "appId": "com.labscheduler.app",
@@ -26,7 +26,13 @@
       "output": "dist-electron"
     },
     "npmRebuild": false,
-    "publish": null,
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "kyletnguyen",
+        "repo": "scheduler"
+      }
+    ],
     "files": [
       "electron/**/*"
     ],
@@ -58,18 +64,21 @@
       "perMachine": false,
       "allowToChangeInstallationDirectory": false,
       "allowElevation": true,
-      "runAfterFinish": true
+      "runAfterFinish": true,
+      "artifactName": "Lab-Scheduler-Setup-${version}.${ext}"
     },
     "mac": {
       "target": [
-        "dmg"
+        "dmg",
+        "zip"
       ],
       "category": "public.app-category.business",
       "identity": null,
       "hardenedRuntime": true,
       "gatekeeperAssess": false,
       "entitlements": "mac_config/entitlements.mac.plist",
-      "entitlementsInherit": "mac_config/entitlements.mac.plist"
+      "entitlementsInherit": "mac_config/entitlements.mac.plist",
+      "artifactName": "Lab-Scheduler-${version}-${arch}.${ext}"
     }
   },
   "pnpm": {
@@ -87,6 +96,7 @@
     "concurrently": "^9.1.0",
     "electron": "^33.4.0",
     "electron-builder": "^25.1.8",
+    "electron-updater": "^6.8.11",
     "esbuild": "^0.28.0",
     "typescript": "^5.7.0"
   }
