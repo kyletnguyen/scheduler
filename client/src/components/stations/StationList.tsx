@@ -1,6 +1,13 @@
 import { useState } from 'react';
 import { useStations, useCreateStation, useDeleteStation, useUpdateStation } from '../../hooks/useStations';
 import toast from 'react-hot-toast';
+import { stationNeeds, type ShiftKey } from '../../utils/stationNeeds';
+
+const TOTAL_COLS: { shift: ShiftKey; label: string; color: string }[] = [
+  { shift: 'am', label: 'AM', color: 'text-amber-600' },
+  { shift: 'pm', label: 'PM', color: 'text-indigo-600' },
+  { shift: 'night', label: 'Night', color: 'text-gray-600' },
+];
 
 export default function StationList() {
   const { data: stations = [], isLoading } = useStations();
@@ -40,7 +47,9 @@ export default function StationList() {
       </div>
 
       <p className="text-sm text-gray-500 mb-4">
-        Set staffing range per station. Every station requires at least 1 CLS or Admin. Toggle "Allows MLT" if MLTs can fill remaining slots.
+        Set how many CLS each station needs per shift. Every station requires at least 1 CLS or Admin. Stations that allow MLTs
+        also get 1 MLT seat, so <span className="font-medium text-gray-700">Total staff</span> is the number the schedule
+        warnings check (e.g. "needs 3 staff").
       </p>
 
       <div className="bg-white rounded-lg shadow overflow-hidden mb-4">
@@ -86,6 +95,14 @@ export default function StationList() {
                   <div>Night</div>
                 </div>
               </th>
+              {TOTAL_COLS.map(c => (
+                <th key={c.shift} className={`text-center px-2 py-3 font-medium ${c.color} bg-gray-100`}>
+                  <div className="leading-tight">
+                    <div className="text-[10px]">Total staff</div>
+                    <div>{c.label}</div>
+                  </div>
+                </th>
+              ))}
               <th className="text-center px-4 py-3 font-medium text-gray-600">Allows MLT</th>
               <th className="text-right px-4 py-3 font-medium text-gray-600">Actions</th>
             </tr>
@@ -134,6 +151,19 @@ export default function StationList() {
                     />
                   </div>
                 </td>
+                {TOTAL_COLS.map(c => {
+                  const n = stationNeeds(station, c.shift);
+                  return (
+                    <td
+                      key={c.shift}
+                      className="px-2 py-3 text-center bg-gray-50"
+                      title={`${station.name} ${c.label}: needs ${n.total} staff (${n.breakdown})`}
+                    >
+                      <span className="font-semibold text-gray-900">{n.total}</span>{' '}
+                      <span className="text-xs text-gray-500 whitespace-nowrap">({n.breakdown})</span>
+                    </td>
+                  );
+                })}
                 <td className="px-4 py-3 text-center">
                   <button
                     onClick={() => handleUpdate(station.id, station.name, 'require_cls', station.require_cls ? 0 : 1)}
@@ -158,7 +188,7 @@ export default function StationList() {
             ))}
             {stations.length === 0 && (
               <tr>
-                <td colSpan={6} className="px-4 py-8 text-center text-gray-400">
+                <td colSpan={9} className="px-4 py-8 text-center text-gray-400">
                   No stations yet. Add one to get started.
                 </td>
               </tr>
@@ -166,6 +196,9 @@ export default function StationList() {
           </tbody>
         </table>
       </div>
+      <p className="text-xs text-gray-500">
+        Weekends: Hematology/UA and Chemistry share one floating MLT, so their totals aren't checked per station on Saturdays and Sundays.
+      </p>
     </div>
   );
 }
