@@ -1,11 +1,12 @@
-import React, { useState, useMemo, useCallback, useRef } from 'react';
+import React, { useState, useMemo, useCallback, useRef, useEffect } from 'react';
 import { format, startOfMonth, endOfMonth, eachDayOfInterval, getDay, addMonths, subMonths } from 'date-fns';
 import { useUpdateEmployee, useSaveConstraints, useEmployees } from '../../hooks/useEmployees';
 import { useStations, useSaveEmployeeStations } from '../../hooks/useStations';
 import { useTimeOff, useCreateTimeOff, useDeleteTimeOff, useClearTimeOff } from '../../hooks/useTimeOff';
 import { usePTOImpact } from '../../hooks/useSchedule';
-import type { Employee, DefaultShift } from '../../types';
-import { buildStationStyleMap } from '../../utils/stationStyles';
+import type { Employee, DefaultShift, Station } from '../../types';
+import { buildStationStyleMap, isAdminStation } from '../../utils/stationStyles';
+import { isValidEmail, emailForApi } from '../../utils/email';
 import toast from 'react-hot-toast';
 
 interface Props {
@@ -24,41 +25,90 @@ const TABS: { key: Tab; label: string }[] = [
 
 export default function EmployeeModal({ employee, onClose }: Props) {
   const [tab, setTab] = useState<Tab>('details');
+  // Unsaved edits on the current tab (switching tabs or closing discards them)
+  const [dirty, setDirty] = useState(false);
+  const [pending, setPending] = useState<{ label: string; run: () => void } | null>(null);
+  const reportDirty = useCallback((d: boolean) => setDirty(d), []);
+
+  /** Run an action that would discard the current tab's edits — ask first if there are any. */
+  const guard = (label: string, run: () => void) => {
+    if (!dirty) { run(); return; }
+    setPending({ label, run });
+  };
+  const switchTab = (next: Tab) => {
+    if (next === tab) return;
+    guard(`switch to ${TABS.find(t => t.key === next)?.label}`, () => { setDirty(false); setTab(next); });
+  };
+  const requestClose = () => guard('close', onClose);
+  const currentLabel = TABS.find(t => t.key === tab)?.label ?? '';
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center">
-      <div className="absolute inset-0 bg-black/40" onClick={onClose} />
+      <div className="absolute inset-0 bg-black/40" onClick={requestClose} />
       <div className="relative bg-white rounded-xl shadow-2xl w-full max-w-3xl max-h-[85vh] flex flex-col">
         {/* Header */}
         <div className="flex items-center justify-between px-6 pt-5 pb-3">
           <h2 className="text-lg font-bold text-gray-900">{employee.name}</h2>
-          <button onClick={onClose} className="text-gray-400 hover:text-gray-600 text-xl leading-none">&times;</button>
+          <button onClick={requestClose} className="text-gray-500 hover:text-gray-700 text-xl leading-none" aria-label="Close">&times;</button>
         </div>
 
         {/* Tabs */}
-        <div className="flex gap-1 px-6 border-b border-gray-200">
+        <div className="flex gap-1 px-6 border-b border-gray-200" role="tablist">
           {TABS.map((t) => (
             <button
               key={t.key}
-              onClick={() => setTab(t.key)}
+              role="tab"
+              aria-selected={tab === t.key}
+              onClick={() => switchTab(t.key)}
               className={`px-4 py-2 text-sm font-medium border-b-2 transition-colors -mb-px ${
                 tab === t.key
                   ? 'border-blue-600 text-blue-600'
-                  : 'border-transparent text-gray-500 hover:text-gray-700'
+                  : 'border-transparent text-gray-600 hover:text-gray-800'
               }`}
             >
               {t.label}
+              {tab === t.key && dirty && <span className="ml-1" style={{ color: '#7a4a00' }} title="Unsaved changes">•</span>}
             </button>
           ))}
         </div>
 
         {/* Content */}
         <div className="flex-1 overflow-y-auto px-6 py-4">
-          {tab === 'details' && <DetailsTab employee={employee} onClose={onClose} />}
+          {tab === 'details' && <DetailsTab employee={employee} onClose={onClose} onDirtyChange={reportDirty} />}
           {tab === 'timeoff' && <TimeOffTab employee={employee} />}
-          {tab === 'rules' && <RulesTab employee={employee} onClose={onClose} />}
-          {tab === 'stations' && <StationsTab employee={employee} onClose={onClose} />}
+          {tab === 'rules' && <RulesTab employee={employee} onClose={onClose} onDirtyChange={reportDirty} />}
+          {tab === 'stations' && <StationsTab employee={employee} onClose={onClose} onDirtyChange={reportDirty} />}
         </div>
+
+        {/* Unsaved-changes confirmation */}
+        {pending && (
+          <div className="absolute inset-0 z-10 flex items-center justify-center bg-white/70 rounded-xl" role="alertdialog" aria-modal="true" aria-labelledby="unsaved-title">
+            <div className="bg-white border border-gray-200 rounded-xl shadow-2xl w-full max-w-sm mx-4 overflow-hidden">
+              <div className="px-5 py-4">
+                <h3 id="unsaved-title" className="text-base font-bold text-gray-900">Discard unsaved changes?</h3>
+                <p className="text-sm text-gray-600 mt-2">
+                  You have unsaved changes on the {currentLabel} tab. If you {pending.label} now, they will be lost.
+                </p>
+              </div>
+              <div className="px-5 py-3 bg-gray-50 flex justify-end gap-2 border-t border-gray-100">
+                <button
+                  autoFocus
+                  onClick={() => setPending(null)}
+                  className="px-4 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50"
+                >
+                  Keep editing
+                </button>
+                <button
+                  onClick={() => { const run = pending.run; setPending(null); setDirty(false); run(); }}
+                  className="px-4 py-2 text-sm font-medium text-white rounded-lg hover:opacity-90"
+                  style={{ backgroundColor: '#b42318' }}
+                >
+                  Discard changes
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -79,20 +129,28 @@ const ROLE_OPTIONS: { value: Employee['role']; label: string; desc: string }[] =
   { value: 'admin', label: 'Admin', desc: 'Administrative' },
 ];
 
-function DetailsTab({ employee, onClose }: { employee: Employee; onClose: () => void }) {
+function DetailsTab({ employee, onClose, onDirtyChange }: { employee: Employee; onClose: () => void; onDirtyChange?: (dirty: boolean) => void }) {
   const updateMutation = useUpdateEmployee();
   const [name, setName] = useState(employee.name);
   const [type, setType] = useState(employee.employment_type);
   const [hours, setHours] = useState(employee.target_hours_week);
   const [shift, setShift] = useState<DefaultShift>(employee.default_shift);
   const [role, setRole] = useState<Employee['role']>(employee.role);
+  const [email, setEmail] = useState(employee.email ?? '');
+  const [emailTouched, setEmailTouched] = useState(false);
+  const emailValid = isValidEmail(email);
+  const showEmailError = emailTouched && !emailValid;
+
+  const isDirty = name !== employee.name || type !== employee.employment_type || hours !== employee.target_hours_week
+    || shift !== employee.default_shift || role !== employee.role || email.trim() !== (employee.email ?? '');
+  useEffect(() => { onDirtyChange?.(isDirty); }, [isDirty, onDirtyChange]);
 
   const handleSave = () => {
-    if (!name.trim()) return;
+    if (!name.trim() || !emailValid) return;
     updateMutation.mutate(
-      { id: employee.id, name: name.trim(), employment_type: type, target_hours_week: hours, default_shift: shift, role },
+      { id: employee.id, name: name.trim(), employment_type: type, target_hours_week: hours, default_shift: shift, role, email: emailForApi(email) },
       {
-        onSuccess: () => { toast.success('Updated'); onClose(); },
+        onSuccess: () => { toast.success('Updated'); onDirtyChange?.(false); onClose(); },
         onError: (err) => toast.error(err.message),
       }
     );
@@ -109,6 +167,30 @@ function DetailsTab({ employee, onClose }: { employee: Employee; onClose: () => 
           onChange={(e) => setName(e.target.value)}
           className="w-full border border-gray-300 rounded-lg px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
         />
+      </div>
+
+      {/* Email */}
+      <div>
+        <label htmlFor="employee-email" className="block text-sm font-semibold text-gray-700 mb-1.5">
+          Email <span className="font-normal text-gray-500">(optional)</span>
+        </label>
+        <input
+          id="employee-email"
+          type="email"
+          value={email}
+          onChange={(e) => setEmail(e.target.value)}
+          onBlur={() => setEmailTouched(true)}
+          aria-invalid={showEmailError}
+          aria-describedby="employee-email-hint"
+          placeholder="name@example.org"
+          autoComplete="off"
+          className={`w-full border rounded-lg px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:border-transparent ${
+            showEmailError ? 'border-[#b42318] focus:ring-[#b42318]' : 'border-gray-300 focus:ring-blue-500'
+          }`}
+        />
+        <p id="employee-email-hint" className={`text-xs mt-1 ${showEmailError ? 'text-[#b42318] font-medium' : 'text-gray-500'}`}>
+          {showEmailError ? 'Enter a full address like name@example.org, or leave it blank.' : 'Used to send this person their personal schedule.'}
+        </p>
       </div>
 
       {/* Role */}
@@ -174,7 +256,7 @@ function DetailsTab({ employee, onClose }: { employee: Employee; onClose: () => 
 
       {/* Save */}
       <div className="pt-2">
-        <button onClick={handleSave} disabled={updateMutation.isPending || !name.trim()}
+        <button onClick={handleSave} disabled={updateMutation.isPending || !name.trim() || !emailValid}
           className="px-5 py-2.5 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700 disabled:opacity-40 disabled:cursor-not-allowed">
           {updateMutation.isPending ? 'Saving...' : 'Save Changes'}
         </button>
@@ -544,7 +626,7 @@ interface RequiredShift {
   shift: string;
 }
 
-function RulesTab({ employee, onClose }: { employee: Employee; onClose: () => void }) {
+function RulesTab({ employee, onClose, onDirtyChange }: { employee: Employee; onClose: () => void; onDirtyChange?: (dirty: boolean) => void }) {
   const saveMutation = useSaveConstraints();
   const existing = employee.constraints ?? [];
 
@@ -588,7 +670,7 @@ function RulesTab({ employee, onClose }: { employee: Employee; onClose: () => vo
     setNewReqDate('');
   };
 
-  const handleSave = () => {
+  const buildConstraints = () => {
     const constraints: { rule_type: string; rule_value: string }[] = [];
     constraints.push({ rule_type: 'weekend_availability', rule_value: weekendAvail });
     if (weekendAvail === 'alternating') {
@@ -597,13 +679,26 @@ function RulesTab({ employee, onClose }: { employee: Employee; onClose: () => vo
     if (weekendAvail !== 'none' && (offBefore !== 'auto' || offAfter !== 'auto')) {
       constraints.push({ rule_type: 'weekend_off_pattern', rule_value: JSON.stringify({ before: offBefore, after: offAfter }) });
     }
-    for (const day of blockedDays) constraints.push({ rule_type: 'blocked_day', rule_value: day });
-    for (const req of requiredShifts) constraints.push({ rule_type: 'required_shift', rule_value: JSON.stringify(req) });
+    for (const day of [...blockedDays].sort()) constraints.push({ rule_type: 'blocked_day', rule_value: day });
+    for (const req of [...requiredShifts].sort((a, b) => a.date.localeCompare(b.date))) {
+      constraints.push({ rule_type: 'required_shift', rule_value: JSON.stringify(req) });
+    }
+    return constraints;
+  };
+
+  // Dirty = current rules differ from what the tab opened with
+  const snapshot = JSON.stringify(buildConstraints());
+  const [initialSnapshot] = useState(snapshot);
+  const isDirty = snapshot !== initialSnapshot;
+  useEffect(() => { onDirtyChange?.(isDirty); }, [isDirty, onDirtyChange]);
+
+  const handleSave = () => {
+    const constraints = buildConstraints();
 
     saveMutation.mutate(
       { employeeId: employee.id, constraints },
       {
-        onSuccess: () => { toast.success('Rules saved'); onClose(); },
+        onSuccess: () => { toast.success('Rules saved'); onDirtyChange?.(false); onClose(); },
         onError: (err) => toast.error(err.message),
       }
     );
@@ -782,58 +877,66 @@ function normalizeToPercents(raw: Map<number, number>): Map<number, number> {
 const PercentSlider = React.memo(function PercentSlider({
   stationId,
   stationName,
-  color,
+  bg,
+  fg,
   abbr,
   pct,
+  sum,
+  suffix,
+  note,
   disabled,
   onCommit,
 }: {
   stationId: number;
   stationName: string;
-  color: string;
+  bg: string;
+  fg: string;
   abbr: string | undefined;
   pct: number;
+  /** Total the value is a share of (bench total), or null when not a share (desk weight). */
+  sum: number | null;
+  suffix: string;
+  note?: string;
   disabled: boolean;
   onCommit: (id: number, value: number) => void;
 }) {
-  const [localValue, setLocalValue] = useState(pct);
+  // Value while dragging (null = show the committed value from the parent)
+  const [dragValue, setDragValue] = useState<number | null>(null);
   const [editing, setEditing] = useState(false);
   const [inputText, setInputText] = useState('');
   const dragging = useRef(false);
 
-  // Sync from parent when not actively dragging
-  const prevPct = useRef(pct);
-  if (pct !== prevPct.current && !dragging.current) {
-    prevPct.current = pct;
-    setLocalValue(pct);
-  }
-
-  const display = dragging.current ? localValue : pct;
+  const display = dragValue ?? pct;
 
   const commitInput = () => {
     const parsed = parseInt(inputText, 10);
     if (!isNaN(parsed)) {
       const clamped = Math.max(0, Math.min(100, parsed));
-      setLocalValue(clamped);
       onCommit(stationId, clamped);
     }
     setEditing(false);
   };
 
   return (
-    <div className="bg-white rounded-lg border border-gray-200 px-4 py-3">
-      <div className="flex items-center justify-between mb-2">
-        <div className="flex items-center gap-2">
+    <div className={`rounded-lg border px-4 py-3 ${sum === null ? 'bg-gray-50 border-dashed border-gray-300' : 'bg-white border-gray-200'}`}>
+      <div className="flex items-center justify-between mb-2 gap-3">
+        <div className="flex items-center gap-2 min-w-0 flex-wrap">
           {abbr && (
             <span
-              className="w-7 h-5 rounded text-[10px] font-bold flex items-center justify-center text-white"
-              style={{ backgroundColor: color }}
+              className="px-1.5 h-5 rounded text-xs font-bold flex items-center justify-center"
+              style={{ backgroundColor: bg, color: fg }}
             >
               {abbr}
             </span>
           )}
           <span className="text-sm font-medium text-gray-800">{stationName}</span>
+          {note && <span className="text-xs text-gray-500">{note}</span>}
         </div>
+        {sum !== null && !editing && (
+          <span className="ml-auto text-xs text-gray-500 tabular-nums whitespace-nowrap" title="Weight ÷ total bench weight">
+            {display} / {sum} =
+          </span>
+        )}
         {editing ? (
           <div className="flex items-center gap-1">
             <input
@@ -850,7 +953,7 @@ const PercentSlider = React.memo(function PercentSlider({
               }}
               className="w-[52px] text-right text-base font-bold text-gray-800 tabular-nums border border-gray-300 rounded px-1.5 py-0.5 focus:outline-none focus:ring-1 focus:ring-green-400"
             />
-            <span className="text-base font-bold text-gray-400">%</span>
+            <span className="text-base font-bold text-gray-500">{suffix}</span>
           </div>
         ) : (
           <button
@@ -858,7 +961,7 @@ const PercentSlider = React.memo(function PercentSlider({
             className="text-base font-bold text-gray-800 tabular-nums w-[48px] text-right hover:text-green-600 cursor-text"
             title="Click to type a value"
           >
-            {display}%
+            {display}{suffix}
           </button>
         )}
       </div>
@@ -868,26 +971,26 @@ const PercentSlider = React.memo(function PercentSlider({
         max={100}
         value={display}
         onPointerDown={() => { dragging.current = true; }}
-        onPointerUp={() => {
+        onPointerUp={(e) => {
           dragging.current = false;
-          onCommit(stationId, localValue);
+          setDragValue(null);
+          onCommit(stationId, Number(e.currentTarget.value));
         }}
-        onLostPointerCapture={() => {
+        onLostPointerCapture={(e) => {
           if (dragging.current) {
             dragging.current = false;
-            onCommit(stationId, localValue);
+            setDragValue(null);
+            onCommit(stationId, Number(e.currentTarget.value));
           }
         }}
         onChange={(e) => {
           const v = Number(e.target.value);
-          setLocalValue(v);
-          if (!dragging.current) {
-            onCommit(stationId, v);
-          }
+          if (dragging.current) setDragValue(v);
+          else onCommit(stationId, v);
         }}
         className="station-slider"
         style={{
-          '--track-color': color,
+          '--track-color': fg,
           '--fill-pct': `${display}%`,
         } as React.CSSProperties}
         disabled={disabled}
@@ -934,19 +1037,20 @@ function redistribute(current: Map<number, number>, changedId: number, newValue:
 
 /** SVG Pie chart — read-only visual showing station distribution */
 function StationPieChart({ slices, size = 140 }: {
-  slices: { color: string; abbr: string; pct: number }[];
+  slices: { color: string; textColor: string; abbr: string; pct: number }[];
   size?: number;
 }) {
   const r = size / 2;
   const ir = r * 0.55; // donut inner radius
-  let cumAngle = -90; // start at top
+  // Start angle of each slice (cumulative, starting at the top)
+  const startAngles = slices.map((_, i) =>
+    -90 + slices.slice(0, i).reduce((sum, sl) => sum + (sl.pct > 0 ? (sl.pct / 100) * 360 : 0), 0));
 
   const paths = slices.map((slice, i) => {
     if (slice.pct <= 0) return null;
     const angle = (slice.pct / 100) * 360;
-    const startAngle = cumAngle;
-    cumAngle += angle;
-    const endAngle = cumAngle;
+    const startAngle = startAngles[i];
+    const endAngle = startAngle + angle;
 
     // Full circle special case
     if (slice.pct >= 100) {
@@ -978,10 +1082,12 @@ function StationPieChart({ slices, size = 140 }: {
         <path
           d={`M ${x1} ${y1} A ${r} ${r} 0 ${large} 1 ${x2} ${y2} L ${ix2} ${iy2} A ${ir} ${ir} 0 ${large} 0 ${ix1} ${iy1} Z`}
           fill={slice.color}
+          stroke="#ffffff"
+          strokeWidth={1.5}
         />
         {angle > 20 && (
           <text x={lx} y={ly} textAnchor="middle" dominantBaseline="central"
-            className="text-[9px] font-bold fill-white pointer-events-none" style={{ textShadow: '0 1px 2px rgba(0,0,0,0.3)' }}>
+            className="text-xs font-bold pointer-events-none" fill={slice.textColor}>
             {slice.abbr}
           </text>
         )}
@@ -998,22 +1104,43 @@ function StationPieChart({ slices, size = 140 }: {
   );
 }
 
-function StationsTab({ employee, onClose }: { employee: Employee; onClose: () => void }) {
+function StationsTab({ employee, onClose, onDirtyChange }: { employee: Employee; onClose: () => void; onDirtyChange?: (dirty: boolean) => void }) {
   const { data: allStations = [] } = useStations();
   const saveMutation = useSaveEmployeeStations();
 
   const stationStyleMap = useMemo(() => buildStationStyleMap(allStations), [allStations]);
 
-  // Percents always sum to 100 — moving one slider redistributes the others.
-  const [percents, setPercents] = useState<Map<number, number>>(() => {
+  // Bench percents always sum to 100 — moving one slider redistributes the others.
+  // Admin (desk) is NOT part of the bench mix (the engine's target excludes it),
+  // so it keeps its own independent weight.
+  const initial = useMemo(() => {
     const raw = new Map<number, number>();
+    let desk: { id: number; weight: number } | null = null;
     for (const s of employee.stations ?? []) {
-      raw.set(s.id, s.weight ?? 50);
+      if (isAdminStation(s)) desk = { id: s.id, weight: s.weight ?? 50 };
+      else raw.set(s.id, s.weight ?? 50);
     }
-    return normalizeToPercents(raw);
-  });
+    return { percents: normalizeToPercents(raw), desk };
+  }, [employee.stations]);
 
-  const toggleStation = (id: number) => {
+  const [percents, setPercents] = useState<Map<number, number>>(initial.percents);
+  const [desk, setDesk] = useState<{ id: number; weight: number } | null>(initial.desk);
+
+  const isDirty = useMemo(() => {
+    if (percents.size !== initial.percents.size) return true;
+    for (const [id, v] of percents) if (initial.percents.get(id) !== v) return true;
+    if ((desk?.id ?? null) !== (initial.desk?.id ?? null)) return true;
+    if ((desk?.weight ?? null) !== (initial.desk?.weight ?? null)) return true;
+    return false;
+  }, [percents, desk, initial]);
+  useEffect(() => { onDirtyChange?.(isDirty); }, [isDirty, onDirtyChange]);
+
+  const toggleStation = (station: Station) => {
+    if (isAdminStation(station)) {
+      setDesk(desk ? null : { id: station.id, weight: initial.desk?.weight ?? 50 });
+      return;
+    }
+    const id = station.id;
     const next = new Map(percents);
     if (next.has(id)) {
       next.delete(id);
@@ -1030,28 +1157,38 @@ function StationsTab({ employee, onClose }: { employee: Employee; onClose: () =>
     setPercents(prev => redistribute(prev, id, value));
   }, []);
 
+  const commitDesk = useCallback((id: number, value: number) => {
+    setDesk({ id, weight: Math.max(0, Math.min(100, Math.round(value))) });
+  }, []);
+
   const handleSave = () => {
     const payload = [...percents.entries()].map(([station_id, weight]) => ({ station_id, weight }));
+    if (desk) payload.push({ station_id: desk.id, weight: desk.weight });
     saveMutation.mutate(
       { employeeId: employee.id, stations: payload },
       {
-        onSuccess: () => { toast.success('Stations saved'); onClose(); },
+        onSuccess: () => { toast.success('Stations saved'); onDirtyChange?.(false); onClose(); },
         onError: (err) => toast.error(err.message),
       }
     );
   };
 
-  const selectedCount = allStations.filter(s => percents.has(s.id)).length;
+  const benchStations = allStations.filter(s => percents.has(s.id));
+  const benchSum = [...percents.values()].reduce((a, b) => a + b, 0);
+  const deskStation = desk ? allStations.find(s => s.id === desk.id) : undefined;
+  const isSupervisor = employee.role === 'admin';
+  const selectedCount = benchStations.length + (desk ? 1 : 0);
 
-  // Build pie slices from selected stations (DB order)
+  // Build pie slices from selected bench stations (DB order)
   const pieSlices = useMemo(() =>
     allStations
       .filter(s => percents.has(s.id))
       .map(s => {
         const style = stationStyleMap[s.name];
         return {
-          color: style?.color ?? '#16a34a',
-          abbr: style?.abbr ?? s.name.charAt(0),
+          color: style?.bg ?? '#e4e8ee',
+          textColor: style?.fg ?? '#263241',
+          abbr: style?.code ?? s.name.charAt(0),
           pct: percents.get(s.id) ?? 0,
         };
       }),
@@ -1060,72 +1197,96 @@ function StationsTab({ employee, onClose }: { employee: Employee; onClose: () =>
 
   return (
     <div className="space-y-4">
-      <p className="text-sm text-gray-500">
-        Click a station to add it. Drag a slider to adjust — the others auto-balance to keep 100%.
+      <p className="text-sm text-gray-600">
+        Click a station to add it. Drag a slider to adjust — the bench stations auto-balance to keep 100%.
+        {' '}Admin (desk) is not part of the bench mix{isSupervisor ? '; set the desk weight separately below.' : '.'}
       </p>
 
       {/* Station toggle pills */}
       <div className="flex flex-wrap gap-2">
         {allStations.map((station) => {
-          const isSelected = percents.has(station.id);
+          const isSelected = isAdminStation(station) ? desk?.id === station.id : percents.has(station.id);
           const style = stationStyleMap[station.name];
           return (
             <button
               key={station.id}
-              onClick={() => toggleStation(station.id)}
+              onClick={() => toggleStation(station)}
+              aria-pressed={isSelected}
               className={`px-4 py-2 rounded-lg text-sm font-medium transition-all border ${
                 isSelected
-                  ? 'text-white border-transparent shadow-sm'
+                  ? 'border-transparent shadow-sm'
                   : 'bg-gray-100 border-gray-200 text-gray-600 hover:bg-gray-200'
               }`}
-              style={isSelected && style ? { backgroundColor: style.color } : undefined}
+              style={isSelected && style ? { backgroundColor: style.bg, color: style.fg } : undefined}
             >
-              {isSelected && style ? `${style.abbr} · ` : ''}{station.name}
+              {isSelected && style ? `${style.code} · ` : ''}{station.name}
             </button>
           );
         })}
         {allStations.length === 0 && (
-          <span className="text-sm text-gray-400">No stations configured yet.</span>
+          <span className="text-sm text-gray-500">No stations configured yet.</span>
         )}
       </div>
 
       {/* Pie chart + sliders */}
-      {selectedCount > 0 && (
+      {benchStations.length > 0 && (
         <div className="flex gap-5 items-start">
           {/* Pie */}
-          <div className="shrink-0">
+          <div className="shrink-0 text-center">
             <StationPieChart slices={pieSlices} />
+            <div className="text-xs text-gray-600 mt-1">Bench mix</div>
           </div>
 
           {/* Sliders */}
           <div className="flex-1 space-y-2 min-w-0">
-            {allStations
-              .filter(s => percents.has(s.id))
-              .map((station) => {
-                const style = stationStyleMap[station.name];
-                const color = style?.color ?? '#16a34a';
-                return (
-                  <PercentSlider
-                    key={station.id}
-                    stationId={station.id}
-                    stationName={station.name}
-                    color={color}
-                    abbr={style?.abbr}
-                    pct={percents.get(station.id) ?? 0}
-                    disabled={selectedCount < 2}
-                    onCommit={commitPercent}
-                  />
-                );
-              })}
+            <div className="flex items-center justify-between text-xs text-gray-600">
+              <span>Share of bench days (Admin excluded)</span>
+              <span className="tabular-nums">Total <span className="font-semibold text-gray-900">{benchSum}%</span></span>
+            </div>
+            {benchStations.map((station) => {
+              const style = stationStyleMap[station.name];
+              return (
+                <PercentSlider
+                  key={station.id}
+                  stationId={station.id}
+                  stationName={station.name}
+                  bg={style?.bg ?? '#e4e8ee'}
+                  fg={style?.fg ?? '#263241'}
+                  abbr={style?.code}
+                  pct={percents.get(station.id) ?? 0}
+                  sum={benchSum}
+                  suffix="%"
+                  disabled={benchStations.length < 2}
+                  onCommit={commitPercent}
+                />
+              );
+            })}
           </div>
         </div>
       )}
 
-      <div className="pt-1">
+      {desk && deskStation && (
+        <PercentSlider
+          stationId={deskStation.id}
+          stationName={deskStation.name}
+          bg={stationStyleMap[deskStation.name]?.bg ?? '#e4e8ee'}
+          fg={stationStyleMap[deskStation.name]?.fg ?? '#263241'}
+          abbr={stationStyleMap[deskStation.name]?.code}
+          pct={desk.weight}
+          sum={null}
+          suffix=""
+          note="Desk weight (not part of station mix)"
+          disabled={false}
+          onCommit={commitDesk}
+        />
+      )}
+
+      <div className="pt-1 flex items-center gap-3">
         <button onClick={handleSave} disabled={saveMutation.isPending || selectedCount === 0}
           className="px-5 py-2 bg-green-600 text-white rounded-lg text-sm font-medium hover:bg-green-700 disabled:opacity-50">
           {saveMutation.isPending ? 'Saving...' : 'Save Preferences'}
         </button>
+        {isDirty && <span className="text-xs font-medium" style={{ color: '#7a4a00' }}>Unsaved changes</span>}
       </div>
     </div>
   );

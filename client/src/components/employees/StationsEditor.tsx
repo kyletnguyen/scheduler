@@ -1,7 +1,7 @@
 import React, { useState, useMemo, useCallback, useRef } from 'react';
 import { useStations, useSaveEmployeeStations } from '../../hooks/useStations';
 import type { Employee } from '../../types';
-import { buildStationStyleMap } from '../../utils/stationStyles';
+import { buildStationStyleMap, benchShares, isAdminStation } from '../../utils/stationStyles';
 import toast from 'react-hot-toast';
 
 interface Props {
@@ -13,59 +13,61 @@ interface Props {
 const StationSlider = React.memo(function StationSlider({
   stationId,
   stationName,
-  color,
-  abbr,
+  bg,
+  fg,
+  code,
   committedWeight,
   share,
+  sum,
+  isDesk,
   onCommit,
 }: {
   stationId: number;
   stationName: string;
-  color: string;
-  abbr: string | undefined;
+  bg: string;
+  fg: string;
+  code: string | undefined;
   committedWeight: number;
-  share: number;
+  /** Bench share 0-100, or null for the Admin desk (not part of the mix). */
+  share: number | null;
+  /** Sum of bench weights the share is computed from. */
+  sum: number;
+  isDesk: boolean;
   onCommit: (id: number, value: number) => void;
 }) {
-  const [localValue, setLocalValue] = useState(committedWeight);
+  // Value while dragging (null = show the committed value from the parent)
+  const [dragValue, setDragValue] = useState<number | null>(null);
   const [editing, setEditing] = useState(false);
   const [inputText, setInputText] = useState('');
   const dragging = useRef(false);
 
-  // Sync from parent when not actively dragging
-  const prevCommitted = useRef(committedWeight);
-  if (committedWeight !== prevCommitted.current && !dragging.current) {
-    prevCommitted.current = committedWeight;
-    setLocalValue(committedWeight);
-  }
-
-  const display = dragging.current ? localValue : committedWeight;
+  const display = dragValue ?? committedWeight;
 
   const commitInput = () => {
     const parsed = parseInt(inputText, 10);
     if (!isNaN(parsed)) {
       const clamped = Math.max(0, Math.min(100, parsed));
-      setLocalValue(clamped);
       onCommit(stationId, clamped);
     }
     setEditing(false);
   };
 
   return (
-    <div className="bg-white rounded-lg border border-gray-200 px-3 py-2">
-      <div className="flex items-center justify-between mb-1.5">
-        <div className="flex items-center gap-2">
-          {abbr && (
+    <div className={`rounded-lg border px-3 py-2 ${isDesk ? 'bg-gray-50 border-dashed border-gray-300' : 'bg-white border-gray-200'}`}>
+      <div className="flex items-center justify-between mb-1.5 gap-3">
+        <div className="flex items-center gap-2 min-w-0">
+          {code && (
             <span
-              className="w-6 h-4 rounded text-[9px] font-bold flex items-center justify-center text-white shrink-0"
-              style={{ backgroundColor: color }}
+              className="px-1.5 h-5 rounded text-xs font-bold flex items-center justify-center shrink-0"
+              style={{ backgroundColor: bg, color: fg }}
             >
-              {abbr}
+              {code}
             </span>
           )}
-          <span className="text-xs font-medium text-gray-800">{stationName}</span>
+          <span className="text-sm font-medium text-gray-800">{stationName}</span>
+          {isDesk && <span className="text-xs text-gray-500">Desk weight (not part of station mix)</span>}
         </div>
-        <div className="flex items-center gap-3 text-[10px] tabular-nums">
+        <div className="flex items-center gap-3 text-xs tabular-nums shrink-0">
           {editing ? (
             <div className="flex items-center gap-0.5">
               <span className="text-gray-500">wt</span>
@@ -81,24 +83,28 @@ const StationSlider = React.memo(function StationSlider({
                   if (e.key === 'Enter') commitInput();
                   if (e.key === 'Escape') setEditing(false);
                 }}
-                className="w-[40px] text-right text-[10px] font-semibold text-gray-800 border border-gray-300 rounded px-1 py-0.5 focus:outline-none focus:ring-1 focus:ring-green-400"
+                className="w-[48px] text-right text-xs font-semibold text-gray-800 border border-gray-300 rounded px-1 py-0.5 focus:outline-none focus:ring-1 focus:ring-green-400"
               />
             </div>
           ) : (
             <button
               onClick={() => { setInputText(String(display)); setEditing(true); }}
-              className="text-gray-500 hover:text-green-600 cursor-text w-[42px]"
+              className="text-gray-600 hover:text-green-700 cursor-text"
               title="Click to type a value"
             >
-              wt <span className="font-semibold text-gray-800">{display}</span>
+              wt <span className="font-semibold text-gray-900">{display}</span>
             </button>
           )}
-          <span
-            className="font-semibold px-1.5 py-0.5 rounded text-white min-w-[36px] text-center"
-            style={{ backgroundColor: color }}
-          >
-            {share}%
-          </span>
+          {share !== null ? (
+            <span className="text-gray-600" title={`${display} of ${sum} total bench weight`}>
+              ÷ {sum} =
+              <span className="ml-1 font-bold px-1.5 py-0.5 rounded min-w-[42px] inline-block text-center" style={{ backgroundColor: bg, color: fg }}>
+                {share}%
+              </span>
+            </span>
+          ) : (
+            <span className="text-gray-500 italic">not in bench %</span>
+          )}
         </div>
       </div>
       <input
@@ -106,27 +112,28 @@ const StationSlider = React.memo(function StationSlider({
         min={0}
         max={100}
         value={display}
+        aria-label={`${stationName} weight`}
         onPointerDown={() => { dragging.current = true; }}
-        onPointerUp={() => {
+        onPointerUp={(e) => {
           dragging.current = false;
-          onCommit(stationId, localValue);
+          setDragValue(null);
+          onCommit(stationId, Number(e.currentTarget.value));
         }}
-        onLostPointerCapture={() => {
+        onLostPointerCapture={(e) => {
           if (dragging.current) {
             dragging.current = false;
-            onCommit(stationId, localValue);
+            setDragValue(null);
+            onCommit(stationId, Number(e.currentTarget.value));
           }
         }}
         onChange={(e) => {
           const v = Number(e.target.value);
-          setLocalValue(v);
-          if (!dragging.current) {
-            onCommit(stationId, v);
-          }
+          if (dragging.current) setDragValue(v);
+          else onCommit(stationId, v);
         }}
         className="station-slider"
         style={{
-          '--track-color': color,
+          '--track-color': fg,
           '--fill-pct': `${display}%`,
         } as React.CSSProperties}
       />
@@ -167,11 +174,17 @@ export default function StationsEditor({ employee, onClose }: Props) {
     });
   }, []);
 
-  const totalWeight = useMemo(() => {
-    let sum = 0;
-    for (const w of weights.values()) sum += w;
-    return sum;
-  }, [weights]);
+  // Bench share excludes Admin (desk), matching the schedule engine's target.
+  const bench = useMemo(() => benchShares(
+    allStations
+      .filter(s => weights.has(s.id))
+      .map(s => ({ stationId: s.id, name: s.name, abbr: s.abbr, weight: weights.get(s.id) ?? 50 })),
+  ), [allStations, weights]);
+
+  const selected = [
+    ...allStations.filter(s => weights.has(s.id) && !isAdminStation(s)),
+    ...allStations.filter(s => weights.has(s.id) && isAdminStation(s)),
+  ];
 
   const handleSave = () => {
     const payload = [...weights.entries()].map(([station_id, weight]) => ({ station_id, weight }));
@@ -188,13 +201,13 @@ export default function StationsEditor({ employee, onClose }: Props) {
     <td colSpan={5} className="px-0 py-0">
       <div className="bg-green-50 border-t border-b border-green-200 px-4 py-3">
         <div className="flex items-center justify-between mb-2">
-          <span className="text-xs font-semibold text-gray-700">Station Preferences — {employee.name}</span>
-          <button onClick={onClose} className="text-gray-400 hover:text-gray-600 text-sm">&times;</button>
+          <span className="text-sm font-semibold text-gray-700">Station Preferences — {employee.name}</span>
+          <button onClick={onClose} className="text-gray-500 hover:text-gray-700 text-sm" aria-label="Close">&times;</button>
         </div>
 
-        <p className="text-xs text-gray-500 mb-3">
+        <p className="text-xs text-gray-600 mb-3">
           Click a station to add it, then drag the slider to set preference strength (0 = last resort, 100 = strongly preferred).
-          The scheduler assigns stations based on these weights — higher weight means more days at that station.
+          The bench % is each station's weight divided by the total bench weight — Admin (desk) is not part of the mix.
         </p>
 
         {/* Station toggle pills */}
@@ -208,43 +221,47 @@ export default function StationsEditor({ employee, onClose }: Props) {
                 onClick={() => toggleStation(station.id)}
                 className={`px-3 py-1.5 rounded text-xs font-medium transition-all border ${
                   isSelected
-                    ? 'text-white border-transparent shadow-sm'
+                    ? 'border-transparent shadow-sm'
                     : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-100'
                 }`}
-                style={isSelected && style ? { backgroundColor: style.color } : undefined}
+                style={isSelected && style ? { backgroundColor: style.bg, color: style.fg } : undefined}
               >
-                {isSelected && style ? `${style.abbr} · ` : ''}{station.name}
+                {isSelected && style ? `${style.code} · ` : ''}{station.name}
               </button>
             );
           })}
           {allStations.length === 0 && (
-            <span className="text-xs text-gray-400">No stations configured. Add them on the Stations page.</span>
+            <span className="text-xs text-gray-500">No stations configured. Add them on the Stations page.</span>
           )}
         </div>
 
-        {/* Sliders — order follows allStations (DB order), never changes */}
-        {allStations.some(s => weights.has(s.id)) && (
+        {selected.length > 0 && (
           <div className="space-y-1.5 mb-3">
-            {allStations
-              .filter(s => weights.has(s.id))
-              .map((station) => {
-                const style = stationStyleMap[station.name];
-                const color = style?.color ?? '#16a34a';
-                const weight = weights.get(station.id) ?? 50;
-                const share = totalWeight > 0 ? Math.round((weight / totalWeight) * 100) : 0;
-                return (
-                  <StationSlider
-                    key={station.id}
-                    stationId={station.id}
-                    stationName={station.name}
-                    color={color}
-                    abbr={style?.abbr}
-                    committedWeight={weight}
-                    share={share}
-                    onCommit={commitWeight}
-                  />
-                );
-              })}
+            {bench.shares.size > 0 && (
+              <div className="text-xs text-gray-600">
+                Bench total weight: <span className="font-semibold text-gray-900">{bench.sum}</span>
+              </div>
+            )}
+            {selected.map((station) => {
+              const style = stationStyleMap[station.name];
+              const isDesk = isAdminStation(station);
+              const frac = bench.shares.get(station.id);
+              return (
+                <StationSlider
+                  key={station.id}
+                  stationId={station.id}
+                  stationName={station.name}
+                  bg={style?.bg ?? '#e4e8ee'}
+                  fg={style?.fg ?? '#263241'}
+                  code={style?.code}
+                  committedWeight={weights.get(station.id) ?? 50}
+                  share={isDesk || frac === undefined ? null : Math.round(frac * 100)}
+                  sum={bench.sum}
+                  isDesk={isDesk}
+                  onCommit={commitWeight}
+                />
+              );
+            })}
           </div>
         )}
 

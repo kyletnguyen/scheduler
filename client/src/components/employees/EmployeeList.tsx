@@ -90,7 +90,7 @@ export default function EmployeeList() {
     timeOffByEmployee.get(t.employee_id)!.push(t.date);
   }
 
-  const handleCreate = (data: { name: string; employment_type: Employee['employment_type']; target_hours_week: number; default_shift: DefaultShift; role: Employee['role'] }) => {
+  const handleCreate = (data: { name: string; employment_type: Employee['employment_type']; target_hours_week: number; default_shift: DefaultShift; role: Employee['role']; email: string | null }) => {
     createMutation.mutate(data, {
       onSuccess: () => { setShowAddForm(false); toast.success('Employee added'); },
       onError: (err) => toast.error(err.message),
@@ -239,6 +239,14 @@ export default function EmployeeList() {
                   >
                     {emp.name}
                   </button>
+                  {!emp.email && (
+                    <span
+                      className="ml-2 align-middle inline-flex items-center px-1.5 py-0.5 rounded border border-gray-300 bg-white text-xs font-normal text-gray-600"
+                      title="No email address — this person can't be sent a personal schedule. Click the row to add one."
+                    >
+                      no email
+                    </span>
+                  )}
                 </td>
                 <td className="px-4 py-3">
                   <div className="flex gap-1.5">
@@ -325,8 +333,8 @@ export default function EmployeeList() {
                               const dates = stationDates[station].sort();
                               return (
                                 <div key={station} className="flex items-start gap-2">
-                                  <span className="text-white text-[10px] font-bold px-2 py-0.5 rounded shrink-0" style={{ backgroundColor: style.color }}>
-                                    {style.abbr}
+                                  <span className="text-xs font-bold px-2 py-0.5 rounded shrink-0" style={{ backgroundColor: style.bg, color: style.fg }}>
+                                    {style.code}
                                   </span>
                                   <div>
                                     <span className="font-medium text-gray-700">{station}</span>

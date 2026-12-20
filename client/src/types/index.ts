@@ -40,6 +40,8 @@ export interface Employee {
   target_hours_week: number;
   default_shift: DefaultShift;
   role: 'cls' | 'mlt' | 'admin';
+  /** Optional; used to email personal schedules. */
+  email?: string | null;
   is_active: number;
   created_at: string;
   constraints: EmployeeConstraint[];

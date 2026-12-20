@@ -1,9 +1,10 @@
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import type { Employee, DefaultShift } from '../../types';
+import { isValidEmail, emailForApi } from '../../utils/email';
 
 interface Props {
   employee?: Employee | null;
-  onSubmit: (data: { name: string; employment_type: Employee['employment_type']; target_hours_week: number; default_shift: DefaultShift; role: Employee['role'] }) => void;
+  onSubmit: (data: { name: string; employment_type: Employee['employment_type']; target_hours_week: number; default_shift: DefaultShift; role: Employee['role']; email: string | null }) => void;
   onCancel: () => void;
 }
 
@@ -32,17 +33,21 @@ export default function EmployeeForm({ employee, onSubmit, onCancel }: Props) {
   const [hours, setHours] = useState(employee?.target_hours_week ?? 40);
   const [shift, setShift] = useState<DefaultShift>(employee?.default_shift ?? 'am');
   const [role, setRole] = useState<Employee['role']>(employee?.role ?? 'cls');
+  const [email, setEmail] = useState(employee?.email ?? '');
+  const [emailTouched, setEmailTouched] = useState(false);
+  const emailValid = isValidEmail(email);
+  const showEmailError = emailTouched && !emailValid;
 
-  useEffect(() => {
-    if (!employee) {
-      setHours(HOUR_DEFAULTS[type]);
-    }
-  }, [type, employee]);
+  const changeType = (next: Employee['employment_type']) => {
+    setType(next);
+    // New employees get the usual hours for the employment type
+    if (!employee) setHours(HOUR_DEFAULTS[next]);
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) return;
-    onSubmit({ name: name.trim(), employment_type: type, target_hours_week: hours, default_shift: shift, role });
+    if (!name.trim() || !emailValid) return;
+    onSubmit({ name: name.trim(), employment_type: type, target_hours_week: hours, default_shift: shift, role, email: emailForApi(email) });
   };
 
   const isEdit = !!employee;
@@ -70,6 +75,30 @@ export default function EmployeeForm({ employee, onSubmit, onCancel }: Props) {
               autoFocus
               required
             />
+          </div>
+
+          {/* Email */}
+          <div>
+            <label htmlFor="new-employee-email" className="block text-sm font-semibold text-gray-700 mb-1.5">
+              Email <span className="font-normal text-gray-500">(optional)</span>
+            </label>
+            <input
+              id="new-employee-email"
+              type="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              onBlur={() => setEmailTouched(true)}
+              aria-invalid={showEmailError}
+              aria-describedby="new-employee-email-hint"
+              className={`w-full border rounded-lg px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:border-transparent ${
+                showEmailError ? 'border-[#b42318] focus:ring-[#b42318]' : 'border-gray-300 focus:ring-blue-500'
+              }`}
+              placeholder="name@example.org"
+              autoComplete="off"
+            />
+            <p id="new-employee-email-hint" className={`text-xs mt-1 ${showEmailError ? 'text-[#b42318] font-medium' : 'text-gray-500'}`}>
+              {!showEmailError ? 'Used to send this person their personal schedule.' : 'Enter a full address like name@example.org, or leave it blank.'}
+            </p>
           </div>
 
           {/* Role */}
@@ -100,7 +129,7 @@ export default function EmployeeForm({ employee, onSubmit, onCancel }: Props) {
               <label className="block text-sm font-semibold text-gray-700 mb-1.5">Employment</label>
               <select
                 value={type}
-                onChange={(e) => setType(e.target.value as Employee['employment_type'])}
+                onChange={(e) => changeType(e.target.value as Employee['employment_type'])}
                 className="w-full border border-gray-300 rounded-lg px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent bg-white"
               >
                 <option value="full-time">Full-Time</option>
@@ -155,7 +184,7 @@ export default function EmployeeForm({ employee, onSubmit, onCancel }: Props) {
             </button>
             <button
               type="submit"
-              disabled={!name.trim()}
+              disabled={!name.trim() || !emailValid}
               className="px-5 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               {isEdit ? 'Save Changes' : 'Add Employee'}

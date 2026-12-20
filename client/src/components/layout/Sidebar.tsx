@@ -21,8 +21,8 @@ export default function Sidebar() {
       if (!res.ok) throw new Error(data.error);
       toast.success('Database reset. Restarting...');
       setTimeout(() => window.location.reload(), 1500);
-    } catch (err: any) {
-      toast.error(err.message);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setResetting(false);
       setConfirming(false);
