@@ -130,3 +130,84 @@ export interface DayMarker {
   kind: MarkerKind;
   label: string | null;
 }
+
+// ─── v2.2: rules checklist, policy settings, leave types, day board ───
+
+export type LeaveType = 'pto' | 'sick' | 'loa' | 'jury';
+
+/** GET /api/time-off rows from v2.2 carry a leave type (older servers omit it → PTO). */
+export type TimeOffWithLeave = TimeOffEntry & { leave_type?: LeaveType | null };
+
+/** GET /api/schedule rows from v2.2 carry lock/source/activity (older servers omit them). */
+export type AssignmentWithMeta = ScheduleAssignment & {
+  locked?: number | boolean | null;
+  source?: string | null;
+  /** Training / orientation code, e.g. 'TRN' or 'ORN' (null = normal shift). */
+  activity?: string | null;
+};
+
+export type RuleEnforcement = 'generator' | 'manual-edit check' | 'warning';
+export type RuleStatus = 'holds' | 'violated' | 'not-checked';
+
+export interface RuleViolation {
+  date?: string;
+  employee?: string;
+  detail: string;
+}
+
+export interface SchedulingRule {
+  id: string;
+  category: string;
+  title: string;
+  description: string;
+  enforcedBy: RuleEnforcement[];
+  policyKey?: string;
+  policyValue?: string;
+  tests: string[];
+  status: RuleStatus;
+  violations: RuleViolation[];
+}
+
+export interface RulesResponse {
+  month: string;
+  rules: SchedulingRule[];
+}
+
+export interface PolicySettings {
+  mlt_alone_weekend_hema_chem: 'allowed' | 'not_allowed';
+  supervisor_weekend_rotation: 'every_nth' | 'once_per_month';
+  attest_pattern: 'every_other_first_full' | 'none';
+  holidays: string[];
+  week_start: 'sun';
+}
+
+export type PolicyKey = keyof PolicySettings;
+
+/** GET /api/schedule/employee/:id?month= */
+export interface EmployeeMonthSchedule {
+  employee: Pick<Employee, 'id' | 'name' | 'role' | 'employment_type' | 'default_shift' | 'target_hours_week'> & { email?: string | null; is_active?: number };
+  month: string;
+  assignments: {
+    id: number;
+    date: string;
+    shift_id: number;
+    shift_name: string;
+    start_time?: string;
+    end_time?: string;
+    station_id: number | null;
+    station_name: string | null;
+    station_abbr?: string | null;
+    locked?: number | boolean | null;
+    source?: string | null;
+    activity?: string | null;
+  }[];
+  time_off: {
+    id: number;
+    date: string;
+    off_type: OffType;
+    start_time: string | null;
+    end_time: string | null;
+    reason: string | null;
+    leave_type?: LeaveType | null;
+  }[];
+}

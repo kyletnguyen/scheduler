@@ -1,11 +1,11 @@
-import type { TimeOffEntry, OffType } from '../types';
+import type { OffType, LeaveType, TimeOffWithLeave } from '../types';
 
 const BASE = '/api/time-off';
 
 export async function fetchTimeOff(params?: {
   employee_id?: number;
   month?: string;
-}): Promise<TimeOffEntry[]> {
+}): Promise<TimeOffWithLeave[]> {
   const searchParams = new URLSearchParams();
   if (params?.employee_id) searchParams.set('employee_id', String(params.employee_id));
   if (params?.month) searchParams.set('month', params.month);
@@ -21,13 +21,18 @@ export async function createTimeOff(data: {
   start_time?: string;
   end_time?: string;
   reason?: string;
-}): Promise<TimeOffEntry[]> {
+  /** v2.2: PTO / sick / leave of absence / jury duty (older servers ignore it). */
+  leave_type?: LeaveType;
+}): Promise<TimeOffWithLeave[]> {
   const res = await fetch(BASE, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
   });
-  if (!res.ok) throw new Error('Failed to create time-off');
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(typeof err?.error === 'string' ? err.error : 'Failed to create time-off');
+  }
   return res.json();
 }
 
