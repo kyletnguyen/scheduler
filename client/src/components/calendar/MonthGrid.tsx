@@ -5,11 +5,12 @@ import { useSchedule, useShifts, useWarnings, useDeleteAssignment, useUpdateAssi
 import { useEmployees } from '../../hooks/useEmployees';
 import { useTimeOff } from '../../hooks/useTimeOff';
 import { useStations, useUpdateStation } from '../../hooks/useStations';
-import { createAssignment, fetchSchedule } from '../../api/schedules';
+import { createAssignment, fetchSchedule, deleteAssignments } from '../../api/schedules';
 import { fetchTimeOff } from '../../api/timeOff';
 import AssignmentModal from './AssignmentModal';
 import AssignmentActionsModal from './AssignmentActionsModal';
 import StationStyleEditor from './StationStyleEditor';
+import GenerateDialog, { type GenerateMode } from './GenerateDialog';
 import { weekendDaysWorked } from '../../utils/weekends';
 import type { Shift, ScheduleAssignment, Employee, Station, TimeOffEntry } from '../../types';
 import {
@@ -66,6 +67,8 @@ function severityOf(w: string): 'critical' | 'warn' | 'info' | 'suggestion' {
 
 /** Station mix flag: actual share this many points (or more) away from the target is red. */
 const MIX_FLAG_POINTS = 10;
+
+const fmtDay = (iso: string) => format(new Date(iso + 'T00:00:00'), 'EEE M/d');
 
 export default function MonthGrid() {
   const [currentDate, setCurrentDate] = useState(new Date());
@@ -182,13 +185,8 @@ export default function MonthGrid() {
   const [showWarnings, setShowWarnings] = useState(true);
   const [coverageModal, setCoverageModal] = useState<{ date: string; shift: string } | null>(null);
   const [employeeDetail, setEmployeeDetail] = useState<number | null>(null);
-  const [confirmDialog, setConfirmDialog] = useState<{
-    title: string;
-    message: string;
-    confirmLabel: string;
-    confirmColor?: string;
-    onConfirm: () => void;
-  } | null>(null);
+  const [showGenerate, setShowGenerate] = useState(false);
+  const [generating, setGenerating] = useState(false);
   const warnings = liveWarnings;
 
   // Arrow key navigation for coverage modal
@@ -343,6 +341,40 @@ export default function MonthGrid() {
     });
   };
 
+  // ── Auto-generate (keep / replace from today / replace month) ──
+  const todayStr = format(new Date(), 'yyyy-MM-dd');
+  const todayInMonth = todayStr.startsWith(month);
+  const fromTodayIds = assignments.filter(a => a.date >= todayStr).map(a => a.id);
+
+  const runGenerate = async (mode: GenerateMode) => {
+    setGenerating(true);
+    try {
+      let removed = 0;
+      if (mode === 'from-today' && fromTodayIds.length > 0) {
+        // Past days stay; everything from today on is regenerated around them.
+        removed = await deleteAssignments(fromTodayIds);
+      } else if (mode === 'replace') {
+        removed = assignments.length;
+      }
+      const data = await generateSchedule.mutateAsync({ clear: mode === 'replace' });
+      setShowGenerate(false);
+      setShowWarnings(true);
+      const parts = [
+        removed > 0 ? `removed ${removed}` : null,
+        mode !== 'replace' ? `kept ${data.kept ?? 0}` : null,
+        `added ${data.inserted}`,
+      ].filter(Boolean).join(', ');
+      toast.success(parts.charAt(0).toUpperCase() + parts.slice(1), { duration: 6000 });
+    } catch (err) {
+      // A partial delete leaves fewer assignments — refresh so the grid shows what is there.
+      qc.invalidateQueries({ queryKey: ['schedule', month] });
+      qc.invalidateQueries({ queryKey: ['warnings', month] });
+      toast.error(err instanceof Error ? err.message : 'Failed to generate schedule');
+    } finally {
+      setGenerating(false);
+    }
+  };
+
   // ── PDF exports ──
   const runExport = async (kind: 'posted' | 'personal') => {
     setExportMenuOpen(false);
@@ -387,7 +419,6 @@ export default function MonthGrid() {
     }
   };
 
-  const todayStr = format(new Date(), 'yyyy-MM-dd');
 
   // Pre-compute warnings grouped by shift for display above the grid
   type ShiftIssue = { severity: 'critical' | 'warn' | 'info' | 'suggestion'; date: string; msg: string; station: string };
@@ -683,28 +714,12 @@ export default function MonthGrid() {
             )}
           </div>
           <button
-            onClick={() => {
-              setConfirmDialog({
-                title: 'Auto-Generate Schedule',
-                message: `Generate schedule for ${format(currentDate, 'MMMM yyyy')}? This will remove all existing assignments for this month, including any manual or forced assignments.`,
-                confirmLabel: 'Generate',
-                onConfirm: () => {
-                  setConfirmDialog(null);
-                  generateSchedule.mutate({ clear: true }, {
-                    onSuccess: (data) => {
-                      toast.success(`Generated ${data.inserted} assignments`);
-                      setShowWarnings(true);
-                    },
-                    onError: (err) => toast.error(err.message),
-                  });
-                },
-              });
-            }}
-            disabled={generateSchedule.isPending}
+            onClick={() => setShowGenerate(true)}
+            disabled={generating}
             className="px-3 min-h-[44px] text-white rounded text-sm font-medium hover:opacity-90 disabled:opacity-50"
             style={{ backgroundColor: UI_COLORS.primary }}
           >
-            {generateSchedule.isPending ? 'Generating...' : 'Auto-Generate'}
+            {generating ? 'Generating…' : 'Auto-Generate'}
           </button>
           <button
             onClick={() => setCurrentDate(subMonths(currentDate, 1))}
@@ -1209,31 +1224,16 @@ export default function MonthGrid() {
         />
       )}
 
-      {/* Confirm Dialog */}
-      {confirmDialog && (
-        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50" onClick={() => setConfirmDialog(null)}>
-          <div className="bg-white rounded-xl shadow-2xl w-full max-w-sm mx-4 overflow-hidden" onClick={e => e.stopPropagation()}>
-            <div className="px-5 py-4">
-              <h3 className="text-base font-bold text-gray-900">{confirmDialog.title}</h3>
-              <p className="text-sm text-gray-600 mt-2 leading-relaxed">{confirmDialog.message}</p>
-            </div>
-            <div className="px-5 py-3 bg-gray-50 flex justify-end gap-2 border-t border-gray-100">
-              <button
-                onClick={() => setConfirmDialog(null)}
-                className="px-4 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={confirmDialog.onConfirm}
-                className={`px-4 py-2 text-sm font-medium text-white rounded-lg hover:opacity-90 ${confirmDialog.confirmColor ?? ''}`}
-                style={confirmDialog.confirmColor ? undefined : { backgroundColor: UI_COLORS.primary }}
-              >
-                {confirmDialog.confirmLabel}
-              </button>
-            </div>
-          </div>
-        </div>
+      {showGenerate && (
+        <GenerateDialog
+          monthLabel={format(currentDate, 'MMMM yyyy')}
+          total={assignments.length}
+          fromToday={fromTodayIds.length}
+          todayLabel={todayInMonth ? fmtDay(todayStr) : null}
+          busy={generating}
+          onGenerate={runGenerate}
+          onClose={() => setShowGenerate(false)}
+        />
       )}
 
       {/* Coverage Gap Modal */}

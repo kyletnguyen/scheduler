@@ -213,7 +213,13 @@ const SECTIONS: HelpSection[] = [
   { id: 'generating', title: 'Generating a Schedule', tags: 'auto-generate algorithm multi-pass layer pipeline clear confirmation',
     render: () => <>
       <P>On the <B>Schedule</B> page, click <B>Auto-Generate</B>.</P>
-      <Callout type="warn">A confirmation dialog warns that existing assignments for the month will be cleared. Click <B>Generate</B> to proceed.</Callout>
+      <P>The dialog asks what to do with assignments that already exist:</P>
+      <UL items={[
+        <><B>Keep existing assignments, fill gaps only</B> (default) — manual edits and past days stay exactly as they are; the generator plans the rest of the month around them.</>,
+        <><B>Replace from today onward</B> (current month only) — removes assignments dated today or later and regenerates those days; past days are kept.</>,
+        <><B>Replace the whole month</B> — removes every assignment for the month (the dialog shows how many) and starts over.</>,
+      ]} />
+      <Callout type="info">When it finishes, a message tells you how many assignments were kept and how many were added.</Callout>
       <H3>Algorithm Summary</H3>
       <OL items={[
         'Day assignment — assigns employees to shifts based on default shift, hour targets, weekend rules, blocked days, required shifts, and PTO.',
