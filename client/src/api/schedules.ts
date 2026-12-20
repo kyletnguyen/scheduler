@@ -21,10 +21,21 @@ export async function createAssignment(data: {
     body: JSON.stringify(data),
   });
   if (!res.ok) {
-    const err = await res.json();
-    throw new Error(err.error || 'Failed to create assignment');
+    const err = await res.json().catch(() => ({}));
+    const message = typeof err?.error === 'string' ? err.error : 'Failed to create assignment';
+    throw new ApiError(message, res.status);
   }
   return res.json();
+}
+
+/** An error response from the API, keeping the HTTP status (409 = can override, 400 = hard rule). */
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
 }
 
 export async function fetchWarnings(month: string): Promise<{ warnings: string[] }> {
