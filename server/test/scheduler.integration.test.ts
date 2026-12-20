@@ -251,10 +251,26 @@ describe('known gaps (todo until fixed)', () => {
     }
   });
 
-  it('the % shown in Station Preferences equals what the engine targets', { todo: 'UI includes Admin in the total; the engine excludes it' }, () => {
-    const mismatched = preferenceReport(ctx, MONTHS.flatMap(m => gen.get(m)!)).filter(r => r.shift === 'am')
-      .flatMap(r => Object.entries(r.stations).filter(([, s]) => Math.abs(s.uiShare - s.target) > 0.01).map(([k]) => `${r.employee}/${k}`));
-    assert.equal(mismatched.length, 0, mismatched.join(', '));
+  it('the % shown in Station Preferences equals what the engine targets', async () => {
+    // Runs the client's own share function (used by both preference editors) on every
+    // employee's real station weights and compares it with the engine's target:
+    // weight / sum of weights over bench stations, Admin excluded.
+    const { benchShares } = await import('../../client/src/utils/stationStyles.js');
+    const bad: string[] = [];
+    for (const e of ctx.employees) {
+      const q = ctx.quals.filter(x => x.employee_id === e.id);
+      if (q.length === 0) continue;
+      const entries = q.map(x => { const s = ctx.stations.find(st => st.id === x.station_id)!; return { stationId: s.id, name: s.name, abbr: s.abbr, weight: x.weight }; });
+      const { shares } = benchShares(entries);
+      const bench = q.filter(x => x.station_id !== ctx.adminStationId);
+      const sum = bench.reduce((a, x) => a + x.weight, 0);
+      for (const x of bench) {
+        const target = sum > 0 ? x.weight / sum : 1 / bench.length;
+        if (Math.abs((shares.get(x.station_id) ?? -1) - target) > 1e-9) bad.push(`${e.name}/${x.station_id}`);
+      }
+      if (ctx.adminStationId && shares.has(ctx.adminStationId)) bad.push(`${e.name}: Admin counted in mix`);
+    }
+    assert.equal(bad.length, 0, bad.join(', '));
   });
 
   it('60/40 and 70/30 splits land within 10 points over three months (AM full-timers)', () => {
