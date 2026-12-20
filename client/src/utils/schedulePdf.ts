@@ -22,6 +22,10 @@ export interface ScheduleExportInput {
   assignments: ScheduleAssignment[];
   timeOff: TimeOffEntry[];
   getStationDisplay: (name: string) => StationDisplay;
+  /** Saturdays (yyyy-MM-dd) whose weekend gets an ATTEST marker. Default: alternating weekends from the first full weekend. */
+  attestWeekends?: string[];
+  /** Holiday dates (yyyy-MM-dd) marked with an asterisk. Default: labHolidays() for the years shown. */
+  holidays?: string[];
 }
 
 interface Cell {
@@ -144,6 +148,32 @@ export function postedSheetSpillMonth(month: Date): string | null {
   return last.getMonth() !== month.getMonth() ? format(last, 'yyyy-MM') : null;
 }
 
+/** Major holidays the lab marks on the sheet (observed dates not shifted). */
+export function labHolidays(year: number): string[] {
+  const nth = (month: number, dow: number, n: number) => {
+    const first = new Date(year, month, 1);
+    return new Date(year, month, 1 + ((dow - getDay(first) + 7) % 7) + (n - 1) * 7);
+  };
+  const lastMon = (month: number) => {
+    const last = endOfMonth(new Date(year, month, 1));
+    return addDays(last, -((getDay(last) - 1 + 7) % 7));
+  };
+  return [
+    new Date(year, 0, 1),   // New Year's Day
+    lastMon(4),             // Memorial Day
+    new Date(year, 6, 4),   // Independence Day
+    nth(8, 1, 1),           // Labor Day
+    nth(10, 4, 4),          // Thanksgiving
+    new Date(year, 11, 25), // Christmas
+  ].map(d => format(d, 'yyyy-MM-dd'));
+}
+
+/** Default ATTEST weekends: every other weekend, starting with the first full Sat–Sun weekend of the month. */
+export function defaultAttestWeekends(days: Date[]): string[] {
+  const sats = days.filter((d, i) => getDay(d) === 6 && days[i + 1] && getDay(days[i + 1]) === 0);
+  return sats.filter((_, i) => i % 2 === 0).map(d => format(d, 'yyyy-MM-dd'));
+}
+
 // ─────────────────────────── Posted sheet ───────────────────────────
 
 const ROLE_GROUPS: { role: Employee['role']; title: string; bar: string }[] = [
@@ -174,6 +204,7 @@ export function exportPostedSchedulePdf(input: ScheduleExportInput): void {
 
   const headerTop = M;
   const tableTop = 66;
+  const markerH = 11;
   const headRowH = 13;
   const footerH = 92;
   const footerTop = H - M - footerH;
@@ -183,6 +214,9 @@ export function exportPostedSchedulePdf(input: ScheduleExportInput): void {
   const MAX_ROW = 26;
 
   const isWeekend = (d: Date) => getDay(d) === 0 || getDay(d) === 6;
+  const attest = new Set(input.attestWeekends ?? defaultAttestWeekends(days));
+  const holidays = new Set(input.holidays ?? [...new Set(days.map(d => d.getFullYear()))].flatMap(labHolidays));
+  const holidaysShown = days.some(d => holidays.has(format(d, 'yyyy-MM-dd')));
 
   const setFill = (hex: string) => { const [r, g, b] = rgb(hex); pdf.setFillColor(r, g, b); };
   const setDraw = (hex: string) => { const [r, g, b] = rgb(hex); pdf.setDrawColor(r, g, b); };
@@ -191,7 +225,8 @@ export function exportPostedSchedulePdf(input: ScheduleExportInput): void {
   /** Centered text that wraps to two lines when it doesn't fit (never below 7pt). */
   const drawCellText = (text: string, cx: number, cy: number, maxW: number, size: number) => {
     pdf.setFontSize(size);
-    if (pdf.getTextWidth(text) <= maxW || (!text.includes(' ') && !text.includes('-'))) {
+    const stack = text.startsWith('AM '); // "AM" over "C"/"H", like the paper sheet
+    if (!stack && (pdf.getTextWidth(text) <= maxW || (!text.includes(' ') && !text.includes('-')))) {
       pdf.text(text, cx, cy + size * 0.35, { align: 'center' });
       return;
     }
@@ -223,8 +258,30 @@ export function exportPostedSchedulePdf(input: ScheduleExportInput): void {
   };
 
   const drawDateHeader = () => {
-    const y1 = tableTop;
-    const y2 = tableTop + headRowH;
+    // Markers row: ATTEST spans the Sat–Sun pair; holidays get an asterisk.
+    const my = tableTop;
+    pdf.setFont('helvetica', 'bold');
+    days.forEach((d, i) => {
+      const x = dayX0 + i * dayW;
+      const ds = format(d, 'yyyy-MM-dd');
+      if (attest.has(ds)) {
+        const span = days[i + 1] && getDay(days[i + 1]) === 0 ? 2 : 1;
+        setFill(UI_COLORS.weekend);
+        setDraw('#374151');
+        pdf.setLineWidth(0.6);
+        pdf.rect(x, my, dayW * span, markerH, 'FD');
+        setText('#111827');
+        pdf.setFontSize(7);
+        pdf.text('ATTEST', x + (dayW * span) / 2, my + markerH / 2 + 2.5, { align: 'center' });
+      }
+      if (holidays.has(ds)) {
+        setText(d.getMonth() !== monthNum ? '#6b7280' : '#111827');
+        pdf.setFontSize(13);
+        pdf.text('*', x + dayW / 2, my + markerH - 0.5, { align: 'center' });
+      }
+    });
+    const y1 = tableTop + markerH;
+    const y2 = y1 + headRowH;
     // Corner: YEAR over MONTH
     setFill('#ffffff');
     setDraw('#374151');
@@ -267,8 +324,8 @@ export function exportPostedSchedulePdf(input: ScheduleExportInput): void {
     });
     // Frame
     pdf.setLineWidth(0.9);
-    pdf.rect(tableX, tableTop, tableW, yBottom - tableTop);
-    pdf.line(dayX0, tableTop, dayX0, yBottom);
+    pdf.rect(tableX, tableTop + markerH, tableW, yBottom - tableTop - markerH);
+    pdf.line(dayX0, tableTop + markerH, dayX0, yBottom);
   };
 
   const drawFooter = (used: Map<string, { code: string; label: string; swatch: Swatch }>) => {
@@ -288,6 +345,7 @@ export function exportPostedSchedulePdf(input: ScheduleExportInput): void {
       const ai = LEGEND_ORDER.indexOf(a.code); const bi = LEGEND_ORDER.indexOf(b.code);
       return (ai === -1 ? 50 : ai) - (bi === -1 ? 50 : bi) || a.code.localeCompare(b.code);
     });
+    if (holidaysShown) entries.push({ code: '*', label: 'Holiday', swatch: PALETTE.off });
     const cols = 3;
     const colW = (legW - 16) / cols;
     const rowH = 13.5;
@@ -364,7 +422,8 @@ export function exportPostedSchedulePdf(input: ScheduleExportInput): void {
 
     const bars = items.filter(i => i.kind === 'bar').length;
     const rows = items.length - bars;
-    const avail = tableBottom - (tableTop + 2 * headRowH) - bars * barH;
+    // Row height comes from the headcount so a whole role group fits one page.
+    const avail = tableBottom - (tableTop + markerH + 2 * headRowH) - bars * barH;
     const rowH = Math.max(MIN_ROW, Math.min(MAX_ROW, avail / Math.max(1, rows)));
 
     const startPage = () => {
@@ -391,7 +450,7 @@ export function exportPostedSchedulePdf(input: ScheduleExportInput): void {
     };
 
     const finishPage = () => {
-      drawWeekendRules(tableTop, y);
+      drawWeekendRules(tableTop + markerH, y);
       // Section bars run uninterrupted across the sheet, over the weekend rules.
       for (const b of pageBars) paintBar(b.y, b.label);
       drawFooter(used);

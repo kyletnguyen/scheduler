@@ -61,6 +61,11 @@ interface KnownStation {
   isAdmin?: boolean;
 }
 
+/**
+ * The single source of truth for station codes.
+ * code      = what the app grid shows (AD for the admin desk)
+ * sheetCode = what the posted paper sheet prints for AM shifts (ADM for the admin desk)
+ */
 const KNOWN_BY_ABBR: Record<string, KnownStation> = {
   CH: { swatch: PALETTE.chemistry,  code: 'C',  sheetCode: 'AM C', defaultColor: '#d97706' },
   HM: { swatch: PALETTE.hematology, code: 'H',  sheetCode: 'AM H', defaultColor: '#8b5cf6' },

@@ -467,7 +467,7 @@ export default function MonthGrid() {
             <span className="w-5 h-5 rounded-full text-xs font-bold flex items-center justify-center bg-white" style={{ color: tone.fg }} aria-hidden>!</span>
             {SHIFT_NAME[shiftKey]} shift — {counts}
           </span>
-          <button onClick={() => setShowWarnings(false)} className="text-xs font-medium underline-offset-2 hover:underline">Hide issues</button>
+          <button onClick={() => setShowWarnings(false)} className="text-[12px] font-medium min-h-[44px] -my-2 px-2 underline-offset-2 hover:underline">Hide issues</button>
         </div>
 
         {/* No coverage dates (critical) */}
@@ -641,7 +641,7 @@ export default function MonthGrid() {
                 key={f.value}
                 onClick={() => setShiftFilter(f.value)}
                 aria-pressed={shiftFilter === f.value}
-                className={`px-3 py-1 rounded-md text-sm font-semibold transition-colors ${
+                className={`px-3 min-h-[44px] rounded-md text-sm font-semibold transition-colors ${
                   shiftFilter === f.value ? 'text-white' : 'text-gray-700 hover:bg-gray-100'
                 }`}
                 style={shiftFilter === f.value ? { backgroundColor: UI_COLORS.primary } : undefined}
@@ -658,7 +658,7 @@ export default function MonthGrid() {
               disabled={exporting}
               aria-haspopup="menu"
               aria-expanded={exportMenuOpen}
-              className="px-3 py-1.5 bg-white border border-gray-300 rounded text-sm font-medium text-gray-800 hover:bg-gray-50 disabled:opacity-50"
+              className="px-3 min-h-[44px] bg-white border border-gray-300 rounded text-sm font-medium text-gray-800 hover:bg-gray-50 disabled:opacity-50"
             >
               {exporting ? 'Exporting…' : 'Export PDF ▾'}
             </button>
@@ -697,14 +697,14 @@ export default function MonthGrid() {
               });
             }}
             disabled={generateSchedule.isPending}
-            className="px-3 py-1.5 text-white rounded text-sm font-medium hover:opacity-90 disabled:opacity-50"
+            className="px-3 min-h-[44px] text-white rounded text-sm font-medium hover:opacity-90 disabled:opacity-50"
             style={{ backgroundColor: UI_COLORS.primary }}
           >
             {generateSchedule.isPending ? 'Generating...' : 'Auto-Generate'}
           </button>
           <button
             onClick={() => setCurrentDate(subMonths(currentDate, 1))}
-            className="px-3 py-1.5 bg-white border border-gray-300 rounded text-sm hover:bg-gray-50"
+            className="px-3 min-h-[44px] bg-white border border-gray-300 rounded text-sm hover:bg-gray-50"
             aria-label="Previous month"
           >
             &larr; Prev
@@ -714,7 +714,7 @@ export default function MonthGrid() {
           </span>
           <button
             onClick={() => setCurrentDate(addMonths(currentDate, 1))}
-            className="px-3 py-1.5 bg-white border border-gray-300 rounded text-sm hover:bg-gray-50"
+            className="px-3 min-h-[44px] bg-white border border-gray-300 rounded text-sm hover:bg-gray-50"
             aria-label="Next month"
           >
             Next &rarr;
@@ -827,7 +827,7 @@ export default function MonthGrid() {
       {showWarnings ? (
         visibleShiftKeys.map(k => renderShiftWarnings(k))
       ) : (
-        <button onClick={() => setShowWarnings(true)} className="mb-3 text-sm font-medium hover:underline" style={{ color: UI_COLORS.primary }}>
+        <button onClick={() => setShowWarnings(true)} className="mb-3 min-h-[44px] text-sm font-medium hover:underline" style={{ color: UI_COLORS.primary }}>
           Show issues
         </button>
       )}
