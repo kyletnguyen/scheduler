@@ -1,5 +1,5 @@
 /**
- * Month view + Generate & review logic (client/src/utils) checked against the real engine:
+ * Month view + Auto-Generate draft logic (client/src/utils) checked against the real engine:
  *  - monthView.ts: paper-sheet grouping, personal hours, cell states, markers row, keyboard codes
  *  - coverage.ts: the coverage band matches the server's station warnings; suggested fixes work
  *  - mix.ts: station mix vs target matches harness preferenceReport

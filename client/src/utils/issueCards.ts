@@ -174,7 +174,7 @@ export function buildIssueCards(ctx: CardContext): IssueCard[] {
     cards.push({
       id: 'mix', severity: 'review', when: 'Month', date: null, raw: [],
       title: `${offMix.length} ${offMix.length === 1 ? 'person is' : 'people are'} 10+ points off their station mix`,
-      body: `${detail.join(', ')}${offMix.length > 3 ? ', …' : ''}. See the last column.`,
+      body: `${detail.join(', ')}${offMix.length > 3 ? ', …' : ''}. See the Station mix column.`,
       fixes: [],
     });
   }

@@ -140,7 +140,7 @@ export async function generateSchedule(month: string, clear: boolean): Promise<G
   return res.json();
 }
 
-// ─── Generate & review (v2.2) ───
+// ─── Auto-Generate drafts (month view draft mode) ───
 
 export type DraftRequest = Omit<GenerateRequest, 'dryRun'>;
 
@@ -186,7 +186,7 @@ export const DEFAULT_SETTINGS: ScheduleSettings = {
 
 /**
  * GET /api/settings. `supported` is false on a server without the endpoint (404, or the
- * SPA fallback's HTML) — the review page then won't send a dryRun request that an older
+ * SPA fallback's HTML) — the month view then won't send a dryRun request that an older
  * server would treat as a real generate.
  */
 export async function fetchSettings(): Promise<{ settings: ScheduleSettings; supported: boolean }> {
