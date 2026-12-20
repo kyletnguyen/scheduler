@@ -187,6 +187,45 @@ export function overrideAt(list: DraftOverride[], employeeId: number, date: stri
   return list.find(x => x.employee_id === employeeId && x.date === date);
 }
 
+/**
+ * Keeps an edit local: every day of the current preview EXCEPT the edited days is frozen as it is
+ * (working cells become pins, days off become exclusions), so the generator only re-plans the
+ * day the manager touched. Rows the server already keeps (locked / hand edits / before `from`)
+ * and cells the manager edited themselves are left out.
+ */
+export function freezeOtherDays(
+  preview: { employee_id: number; date: string; shift_id: number; station_id: number | null; kept?: boolean }[],
+  employeeIds: number[],
+  dates: string[],
+  editDates: string[],
+  userOverrides: DraftOverride[],
+): DraftOverride[] {
+  const editing = new Set(editDates);
+  const touched = new Set(userOverrides.map(o => `${o.employee_id}|${o.date}`));
+  const working = new Set<string>();
+  const out: DraftOverride[] = [];
+  for (const r of preview) {
+    const key = `${r.employee_id}|${r.date}`;
+    working.add(key);
+    if (editing.has(r.date) || touched.has(key) || r.kept || r.station_id == null) continue;
+    out.push({ kind: 'pin', employee_id: r.employee_id, date: r.date, station_id: r.station_id, shift_id: r.shift_id });
+  }
+  for (const date of dates) {
+    if (editing.has(date)) continue;
+    for (const id of employeeIds) {
+      const key = `${id}|${date}`;
+      if (!working.has(key) && !touched.has(key)) out.push({ kind: 'off', employee_id: id, date });
+    }
+  }
+  return out;
+}
+
+/** The manager's own edits win over frozen cells for the same person and day. */
+export function mergeFrozen(frozen: DraftOverride[], userOverrides: DraftOverride[]): DraftOverride[] {
+  const touched = new Set(userOverrides.map(o => `${o.employee_id}|${o.date}`));
+  return [...frozen.filter(f => !touched.has(`${f.employee_id}|${f.date}`)), ...userOverrides];
+}
+
 /** Pins and exclusions for POST /generate, in a stable order (same edits → same request). */
 export function overridesToRequest(list: DraftOverride[]): DraftEditsRequest {
   const order = (a: { date: string; employee_id: number }, b: { date: string; employee_id: number }) =>

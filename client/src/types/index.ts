@@ -224,6 +224,8 @@ export interface GenerateRequest {
   pins?: { employee_id: number; date: string; station_id: number; shift_id?: number }[];
   /** Draft edits: this person is off that day. */
   exclusions?: { employee_id: number; date: string }[];
+  /** Draft cells held as they are so an edit only re-plans its own day (saved as generated). */
+  holds?: { employee_id: number; date: string; station_id: number; shift_id?: number }[];
 }
 
 export interface DraftAssignment {

@@ -258,6 +258,9 @@ router.get('/warnings', (req, res) => {
 //     unlocked row of that person-day and is saved with source='manual'.
 //   - exclusions: [{ employee_id, date }] — this person is off that day: any unlocked row of that
 //     person-day is dropped and the generator won't schedule them (like a one-day block).
+//   - holds: same shape as pins — cells of the current draft held as they are so an edit only
+//     re-plans the day it touches. Validated and fixed like pins, but saved as generated rows
+//     (not hand edits) and not flagged as pinned.
 //   A locked row can't be pinned elsewhere or excluded (400): unlock it first.
 // The generator is deterministic (seeded by month), so a dryRun returns exactly what the
 // same request without dryRun will save. dryRun writes nothing.
@@ -277,7 +280,8 @@ const generateSchema = z.object({
   from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'from must be YYYY-MM-DD').optional(),
   dryRun: z.boolean().optional(),
   pins: z.array(pinSchema).max(2000).optional(),
-  exclusions: z.array(exclusionSchema).max(2000).optional(),
+  holds: z.array(pinSchema).max(5000).optional(),
+  exclusions: z.array(exclusionSchema).max(5000).optional(),
 });
 
 type Row = { id: number; employee_id: number; shift_id: number; date: string; station_id: number | null; locked: number; source: string; activity: string };
@@ -356,9 +360,11 @@ router.post('/generate', (req, res) => {
      FROM schedule_assignments WHERE date LIKE ? || '%' ORDER BY date, employee_id`
   ).all(month) as Row[];
 
-  const edits = resolveDraftEdits(month, parsed.data.pins ?? [], parsed.data.exclusions ?? [], existing);
+  const userPins = parsed.data.pins ?? [];
+  const edits = resolveDraftEdits(month, [...userPins, ...(parsed.data.holds ?? [])], parsed.data.exclusions ?? [], existing);
   if ('error' in edits) return res.status(400).json({ error: edits.error });
-  const pins = edits.pins;
+  const pins = edits.pins; // the manager's pins first, then held cells
+  const userPinKeys = new Set(pins.slice(0, userPins.length).map(p => `${p.employee_id}|${p.date}`));
   const exclusions = parsed.data.exclusions ?? [];
   // Person-days the draft edits decide: their unlocked saved rows are replaced
   const editedKeys = new Set([...pins, ...exclusions].map(x => `${x.employee_id}|${x.date}`));
@@ -373,7 +379,8 @@ router.post('/generate', (req, res) => {
   const keptKeys = new Set(keep.map(a => `${a.employee_id}|${a.date}`));
   // A pin identical to a locked row is just that row
   const newPins = pins.filter(p => !keptKeys.has(`${p.employee_id}|${p.date}`));
-  const pinKeys = new Set(newPins.map(p => `${p.employee_id}|${p.date}`));
+  // Only the manager's own pins are flagged as pinned and saved as hand edits
+  const pinKeys = new Set(newPins.map(p => `${p.employee_id}|${p.date}`).filter(k => userPinKeys.has(k)));
 
   const { assignments, warnings } = generateSchedule(month, {
     fixedAssignments: [

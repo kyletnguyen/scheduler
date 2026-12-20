@@ -468,3 +468,43 @@ describe('generate: draft pins and exclusions', () => {
     assert.deepEqual(saved(MONTH), before, 'refused requests wrote nothing');
   });
 });
+
+describe('draft edits stay local (holds)', () => {
+  const MONTH = '2027-12';
+  type DryRow = { employee_id: number; shift_id: number; date: string; station_id: number | null; kept: boolean; pinned?: boolean };
+  const dry = async (body: Record<string, unknown>) => {
+    const r = await api('POST', '/api/schedule/generate', { month: MONTH, clear: true, ...body, dryRun: true });
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    return r.json as { assignments: DryRow[] };
+  };
+  const sig = (rows: { employee_id: number; date: string; shift_id: number; station_id: number | null }[], keep: (d: string) => boolean) =>
+    rows.filter(r => keep(r.date)).map(r => `${r.date}|${r.employee_id}|${r.shift_id}|${r.station_id}`).sort();
+
+  it('moving one person on one day leaves every other day of the draft exactly as it was', async () => {
+    const DM = await import('../../client/src/utils/draftMode.js');
+    const base = await dry({});
+    const janelle = empId('Janelle'), bb = stnId('BB');
+    const day = base.assignments.find(a => a.employee_id === janelle && a.station_id != null && a.station_id !== bb && dow(a.date) >= 1 && dow(a.date) <= 5)!;
+    assert.ok(day, 'Janelle has a weekday away from Blood Bank in the draft');
+    const edit = { kind: 'pin' as const, employee_id: janelle, date: day.date, station_id: bb, shift_id: day.shift_id };
+    const staff = (all<{ id: number }>('SELECT id FROM employees WHERE is_active = 1')).map(e => e.id);
+    const frozen = DM.freezeOtherDays(base.assignments, staff, monthDates(MONTH), [day.date], [edit]);
+    const own = DM.overridesToRequest([edit]);
+    const held = DM.overridesToRequest(frozen);
+    const body = { pins: own.pins, holds: held.pins, exclusions: [...own.exclusions, ...held.exclusions] };
+
+    const edited = await dry(body);
+    const notEdited = (d: string) => d !== day.date;
+    assert.deepEqual(sig(edited.assignments, notEdited), sig(base.assignments, notEdited), 'other days are unchanged');
+    assert.equal(edited.assignments.find(a => a.employee_id === janelle && a.date === day.date)?.station_id, bb, 'the edit is applied');
+    assert.deepEqual(edited.assignments.filter(a => a.pinned).map(a => `${a.employee_id}|${a.date}`), [`${janelle}|${day.date}`], 'only the edit is flagged as pinned');
+
+    // Accept saves exactly the edited preview; only the edited cell is a hand edit
+    const real = await api('POST', '/api/schedule/generate', { month: MONTH, clear: true, ...body });
+    assert.equal(real.status, 200, JSON.stringify(real.json));
+    const saved = all<{ employee_id: number; date: string; shift_id: number; station_id: number | null; source: string }>(
+      "SELECT employee_id, date, shift_id, station_id, source FROM schedule_assignments WHERE date LIKE ? || '%'", MONTH);
+    assert.deepEqual(sig(saved, () => true), sig(edited.assignments, () => true), 'saved month equals the edited preview');
+    assert.deepEqual(saved.filter(r => r.source === 'manual').map(r => `${r.employee_id}|${r.date}`), [`${janelle}|${day.date}`]);
+  });
+});

@@ -86,6 +86,9 @@ export default function MonthGrid() {
 
   const employees = useMemo(() => rawEmployees.filter(e => e.is_active !== 0), [rawEmployees]);
   const empById = useMemo(() => new Map(employees.map(e => [e.id, e])), [employees]);
+  // The draft freezes other days per person when you edit one day, so it needs the staff list
+  const { setPeople } = draft;
+  useEffect(() => { setPeople(employees.map(e => e.id)); }, [employees, setPeople]);
   const supported = settingsData ? settingsData.supported : true;
   const dates = useMemo(() => monthDates(month), [month]);
   const todayStr = format(new Date(), 'yyyy-MM-dd');
