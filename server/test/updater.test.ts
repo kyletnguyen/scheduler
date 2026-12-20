@@ -159,6 +159,10 @@ describe('auto-update wiring', () => {
     assert.match(main, /contextIsolation: true/);
     assert.match(main, /nodeIntegration: false/);
     assert.match(main, /setupUpdater\(/);
+    // A draft open on the month view blocks unload; main shows a Discard / Keep working dialog
+    assert.match(main, /will-prevent-unload/);
+    const draftHook = fs.readFileSync(path.join(ROOT, 'client', 'src', 'components', 'calendar', 'useDraftMode.ts'), 'utf8');
+    assert.match(draftHook, /addEventListener\('beforeunload'/);
     const preload = fs.readFileSync(path.join(ROOT, 'electron', 'preload.cjs'), 'utf8');
     const exposed = [...preload.matchAll(/exposeInMainWorld\('(\w+)'/g)].map(m => m[1]);
     assert.deepEqual(exposed, ['labUpdates']);

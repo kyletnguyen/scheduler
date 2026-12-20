@@ -147,10 +147,14 @@ export default function RosterTable(p: Props) {
             const summary = [row.shortDays ? `${row.shortDays} short` : '', row.mltAloneDays ? `${row.mltAloneDays} ⚠` : ''].filter(Boolean).join(' · ');
             return (
               <tr key={row.station.id}>
-                <th scope="row" className="sticky left-0 z-10 bg-white border-b border-gray-100 border-r border-r-gray-300 px-3 h-[24px] text-left font-normal">
-                  <span className="flex items-center gap-2 whitespace-nowrap overflow-hidden">
-                    <span className="inline-flex items-center justify-center min-w-[26px] h-[18px] px-1 rounded text-[12px] font-bold" style={chipStyle({ bg: sd.bg, fg: sd.fg })}>{sd.code}</span>
-                    <span className="text-gray-600 text-[12px] truncate" title={`${row.station.name}: ${rule}`}>{rule}</span>
+                <th scope="row" className="sticky left-0 z-10 bg-white border-b border-gray-100 border-r border-r-gray-300 px-3 py-1 text-left font-normal">
+                  {/* Two short lines so nothing is cut off: what the station needs, then when */}
+                  <span className="flex items-center gap-2 min-w-0" title={`${row.station.name}: ${rule}`}>
+                    <span className="inline-flex shrink-0 items-center justify-center min-w-[26px] h-[18px] px-1 rounded text-[12px] font-bold" style={chipStyle({ bg: sd.bg, fg: sd.fg })}>{sd.code}</span>
+                    <span className="flex flex-col min-w-0 leading-tight">
+                      <span className="text-gray-800 text-[12px] whitespace-nowrap">{row.needs.breakdown}</span>
+                      <span className="text-gray-600 text-[12px]">{row.rule === 'weekdays' ? 'weekdays' : 'every day'}</span>
+                    </span>
                   </span>
                 </th>
                 {row.cells.map((c, i) => {

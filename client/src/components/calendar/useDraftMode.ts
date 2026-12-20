@@ -64,6 +64,15 @@ export function useDraftMode(month: string) {
   }, [query.isError, query.error]);
 
   const active = !!base && base.month === month;
+
+  // Closing the window (or reloading) with a draft open asks first; the desktop app turns
+  // this into a "Discard the draft?" dialog (electron/main.cjs, will-prevent-unload).
+  useEffect(() => {
+    if (!active) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ''; };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [active]);
   // Leaving the month (or the page) drops the draft
   useEffect(() => {
     if (base && base.month !== month) { setBase(null); setOverrides([]); setFrozen([]); history.current = []; }

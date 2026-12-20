@@ -1,4 +1,4 @@
-const { app, BrowserWindow } = require('electron');
+const { app, BrowserWindow, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { setupUpdater } = require('./updater.cjs');
@@ -81,6 +81,20 @@ function createWindow() {
 
   // 127.0.0.1, not localhost: the server binds IPv4 loopback only and localhost may resolve to ::1
   mainWindow.loadURL(`http://127.0.0.1:${PORT}`);
+
+  // The page blocks unload while a schedule draft is open; ask instead of silently refusing
+  mainWindow.webContents.on('will-prevent-unload', (event) => {
+    const choice = dialog.showMessageBoxSync(mainWindow, {
+      type: 'question',
+      buttons: ['Discard draft and close', 'Keep working'],
+      defaultId: 1,
+      cancelId: 1,
+      title: 'Unsaved draft',
+      message: 'You have a schedule draft that is not saved.',
+      detail: 'Close anyway and discard it? Accept the draft first to keep it.',
+    });
+    if (choice === 0) event.preventDefault(); // preventDefault here lets the window close
+  });
 
   mainWindow.on('closed', () => {
     mainWindow = null;
