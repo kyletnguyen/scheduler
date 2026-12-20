@@ -187,13 +187,29 @@ export function buildIssueCards(ctx: CardContext): IssueCard[] {
     if (!groups.has(k)) groups.set(k, []);
     groups.get(k)!.push(w);
   }
+  // Grouped person-level warnings get a title about the group, not the first person's message
+  const groupTitle = (kind: string, ws: ParsedWarning[]): string | null => {
+    const people = new Set(ws.map(w => w.employee).filter(Boolean)).size;
+    const who = `${people} ${people === 1 ? 'person' : 'people'}`;
+    if (kind === 'hours') return `${who} off their weekly hours target (${ws.length} weeks)`;
+    if (kind === 'weekends') return `${who} with back-to-back weekends`;
+    if (kind === 'blocked-day') return `${who} scheduled on a blocked day`;
+    if (kind === 'partial-pto') return `${ws.length} partial-day PTO days need a station`;
+    return null;
+  };
+  const weekOf = (w: ParsedWarning) => w.raw.match(/week of (\d{4}-\d{2}-\d{2})/)?.[1];
   for (const [k, ws] of groups) {
     const first = ws[0];
     const label = (w: ParsedWarning) => `${w.station ? `${w.station} ` : ''}${w.message}${w.date ? ` (${shortDay(w.date)})` : ''}`;
+    const personItem = (w: ParsedWarning) => {
+      const when = w.date ? shortDay(w.date) : weekOf(w) ? `week of ${shortDay(weekOf(w)!)}` : '';
+      return [w.employee, when].filter(Boolean).join(' · ');
+    };
+    const gTitle = ws.length > 1 ? groupTitle(k, ws) : null;
     cards.push({
       id: `warn:${k}`, severity: 'review', when: ws.length === 1 && first.date ? shortDay(first.date) : 'Month', date: ws.length === 1 ? first.date : null,
-      title: ws.length === 1 ? label(first) : `${ws.length} × ${label(first).replace(/\s*\(.*\)$/, '')}`,
-      body: ws.length === 1 ? '' : ws.slice(0, 4).map(w => (w.date ? shortDay(w.date) : w.employee ?? '')).filter(Boolean).join(', ') + (ws.length > 4 ? ', …' : ''),
+      title: ws.length === 1 ? label(first) : gTitle ?? `${ws.length} × ${label(first).replace(/\s*\(.*\)$/, '')}`,
+      body: ws.length === 1 ? '' : ws.slice(0, 4).map(w => (gTitle ? personItem(w) : w.date ? shortDay(w.date) : w.employee ?? '')).filter(Boolean).join(', ') + (ws.length > 4 ? ', …' : ''),
       fixes: [], raw: ws.map(w => w.raw), employeeName: ws.length === 1 ? first.employee : null, station: first.station,
     });
   }

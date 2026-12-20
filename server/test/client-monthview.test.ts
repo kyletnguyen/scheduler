@@ -586,3 +586,23 @@ describe('mix vs target while data is still loading', () => {
     assert.equal(r.text, '');
   });
 });
+
+describe('issue cards: grouped person-level warnings', () => {
+  it('a group of hours warnings is titled by people, not by the first person', () => {
+    const people = ctx.employees.filter(e => ['Randy', 'Angie'].includes(e.name));
+    const cards = IC.buildIssueCards({
+      warnings: [
+        'Randy is 14.5h under target in week of 2026-12-27',
+        'Angie is 12.0h under target in week of 2026-11-29',
+        'Angie is 11.0h under target in week of 2026-12-27',
+      ],
+      filter: 'am' as any, stations: [], people: people as any, codeOf: () => 'C', coverage: [],
+      fixContext: () => null, assignmentFor: () => null,
+    });
+    const hours = cards.find(c => c.id === 'warn:hours');
+    assert.ok(hours, `no hours card in ${JSON.stringify(cards.map(c => c.id))}`);
+    assert.equal(hours!.title, '2 people off their weekly hours target (3 weeks)');
+    assert.ok(hours!.body.includes('Randy · week of') && hours!.body.includes('Angie · week of'), hours!.body);
+    assert.ok(!/^3 × /.test(hours!.title));
+  });
+});

@@ -323,3 +323,38 @@ describe('known gaps (todo until fixed)', () => {
     }
   });
 });
+
+describe('weekly hours warnings at month edges', () => {
+  it('"under target" is only raised when the prorated target is really missed by 10+ hours', () => {
+    const shiftHours = (id: number) => {
+      const s = ctx.shifts.find(x => x.id === id)!;
+      const [sh, sm] = s.start_time.split(':').map(Number), [eh, em] = s.end_time.split(':').map(Number);
+      let hrs = (eh * 60 + em - sh * 60 - sm) / 60; if (hrs <= 0) hrs += 24; return hrs;
+    };
+    const weekOf = (d: string) => addDays(d, -dow(d));
+    let checked = 0;
+    for (const m of ['2026-01', '2026-10', '2026-12']) {
+      const { assignments, warnings } = h.generate(m);
+      const days = monthDates(m);
+      for (const w of warnings) {
+        const mt = w.match(/^(.+) is ([\d.]+)h under target in week of (\d{4}-\d{2}-\d{2})/);
+        if (!mt) continue;
+        const emp = ctx.employees.find(e => e.name === mt[1])!;
+        const wk = mt[3];
+        const hours = assignments.filter(a => a.employee_id === emp.id && weekOf(a.date) === wk).reduce((s, a) => s + shiftHours(a.shift_id), 0)
+          + ctx.timeOff.filter(t => t.employee_id === emp.id && t.off_type === 'full' && weekOf(t.date) === wk && t.date.startsWith(m)).length * 8.5;
+        const weekdays = days.filter(d => weekOf(d) === wk && dow(d) >= 1 && dow(d) <= 5).length;
+        const target = emp.target_hours_week * Math.min(1, weekdays / 5);
+        assert.ok(target - hours >= 10 - 1e-9, `${w}: prorated target ${target}h vs ${hours}h worked is not 10h short`);
+        checked++;
+      }
+    }
+    // the old false alarm: a full-timer with 4 shifts in Dec 27–31 (4 weekdays) is not flagged
+    const dec = h.generate('2026-12');
+    for (const e of ctx.employees.filter(e => e.employment_type === 'full-time')) {
+      const n = dec.assignments.filter(a => a.employee_id === e.id && a.date >= '2026-12-27').length;
+      if (n >= 4) assert.ok(!dec.warnings.some(w => w.startsWith(`${e.name} is`) && w.includes('under target in week of 2026-12-27')), `${e.name} works ${n} days in a 4-weekday week but is flagged`);
+    }
+    assert.ok(checked >= 0);
+  });
+});

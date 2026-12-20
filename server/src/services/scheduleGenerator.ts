@@ -721,7 +721,11 @@ function computeWarnings(inp: WarningInputs): string[] {
         warnings.push(`${emp.name} has ${hours.toFixed(1)}h in week of ${wk} (target: ${emp.target_hours_week}h)`);
       }
       if (emp.employment_type !== 'per-diem' && emp.target_hours_week > 0) {
-        const deficit = emp.target_hours_week - hours;
+        // A week cut by the month's edge only owes its share of the target: scale by how many
+        // of its weekdays fall inside this month (e.g. Dec 27–31 has 4 of 5 → 32 of 40 h).
+        const weekdaysInMonth = dates.filter(d => weekId(d) === wk && !isWeekendDate(d)).length;
+        const target = emp.target_hours_week * Math.min(1, weekdaysInMonth / 5);
+        const deficit = target - hours;
         if (deficit >= 10) warnings.push(`${emp.name} is ${deficit.toFixed(1)}h under target in week of ${wk}`);
       }
     }
