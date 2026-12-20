@@ -63,8 +63,10 @@ const isAnyRole = (s: { any_role?: number | null }) => s.any_role === 1;
 export function stationNeeds(station: CoverageStation, shift: string): StationNeeds {
   const n = baseNeeds(station, shift);
   if (!isAnyRole(station)) return n;
-  const breakdown = `${n.cls} CLS or MLT`;
-  return { cls: 0, mlt: 0, total: n.cls, breakdown, label: `${n.cls} (${breakdown})` };
+  // stationNeeds.ts may already apply any_role (then cls is 0 and total is the head count)
+  const total = n.anyRole ? n.total : n.cls;
+  const breakdown = `${total} CLS or MLT`;
+  return { cls: 0, mlt: 0, total, anyRole: true, breakdown, label: `${total} (${breakdown})` };
 }
 
 /** Supervisors' desk — not a bench station (the engine skips it by name). */

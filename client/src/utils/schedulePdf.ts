@@ -1,16 +1,21 @@
 import { jsPDF } from 'jspdf';
-import { format, getDay, addDays, startOfMonth, endOfMonth, eachDayOfInterval, startOfWeek, endOfWeek } from 'date-fns';
+import { format, getDay, addDays, endOfMonth } from 'date-fns';
 import type { Employee, ScheduleAssignment, Shift, TimeOffEntry } from '../types';
 import { PALETTE, UI_COLORS, hexToRgb, type StationDisplay, type Swatch } from './stationStyles';
-import { weekendDaysWorked } from './weekends';
+import {
+  buildPostedSheet, buildSheetIndex, personalSummary, personalWeeks, postedBox, resolveSheetCell, sheetDays,
+  shiftHoursLabel as sheetShiftHoursLabel, HOURS_PER_SHIFT,
+  type LegendEntry, type PrintExtras, type SheetItem,
+} from './printSheet';
+import { loadPrintExtras } from '../api/print';
 
 /**
  * PDF exports that mirror the hand-made posted paper sheet:
  *  - one landscape Letter page per role group (Supervisors, CLS, MLT)
  *  - one portrait page per employee (personal schedule, for emailing)
  *
- * Every coloured cell also carries a text code so the sheet reads when
- * printed in grayscale.
+ * What goes on the page is built by utils/printSheet.ts (pure, tested); this file only draws.
+ * Every coloured cell also carries a text code so the sheet reads when printed in grayscale.
  */
 
 export interface ScheduleExportInput {
@@ -20,111 +25,25 @@ export interface ScheduleExportInput {
   employees: Employee[];
   shifts: Shift[];
   /** Assignments for the month and (if available) the spill-over days of the next month. */
-  assignments: ScheduleAssignment[];
-  timeOff: TimeOffEntry[];
+  assignments: (ScheduleAssignment & { activity?: string | null })[];
+  timeOff: (TimeOffEntry & { leave_type?: string | null })[];
   getStationDisplay: (name: string) => StationDisplay;
-  /** Saturdays (yyyy-MM-dd) whose weekend gets an ATTEST marker. Default: alternating weekends from the first full weekend. */
-  attestWeekends?: string[];
-  /** Holiday dates (yyyy-MM-dd) marked with an asterisk. Default: labHolidays() for the years shown. */
-  holidays?: string[];
+  /**
+   * Latest post (Posted date / initials box, Notes) and the month's markers. Leave it out and
+   * the export loads them itself (GET /api/posts, GET /api/markers); pass null to skip them.
+   */
+  extras?: PrintExtras | null;
 }
 
-interface Cell {
-  text: string;
-  swatch: Swatch;
-  /** Legend key + label. */
-  legend: { code: string; label: string; swatch: Swatch };
-  /** Long description for the personal calendar. */
-  long: string;
-}
-
-const PTO_LEGEND = { code: 'PTO', label: 'Paid time off', swatch: PALETTE.pto };
-const PARTIAL_LEGEND = { code: '½', label: 'Partial day off', swatch: PALETTE.pto };
-const OFF_LEGEND = { code: 'OFF', label: 'Scheduled day off', swatch: PALETTE.off };
-const PM_LEGEND = { code: 'PM', label: 'PM shift', swatch: PALETTE.pm };
-const NIGHT_LEGEND = { code: 'N', label: 'Night shift', swatch: PALETTE.night };
-const AM_LEGEND = { code: 'AM', label: 'AM shift (no station)', swatch: PALETTE.admin };
-
-const LEGEND_ORDER = ['AM C', 'AM H', 'M', 'BB', 'ADM', 'AM', 'PM', 'N', 'PTO', '½', 'OFF'];
+const ATTEST_SWATCH: Swatch = { bg: '#c9cff0', fg: '#1d2a7a' };
+const FLAG_INK = '#14622f';
 
 function rgb(hex: string): [number, number, number] {
   return hexToRgb(hex);
 }
 
-function hhmm(t: string | undefined): string {
-  return (t ?? '').replace(':', '').padStart(4, '0');
-}
-
-const DEFAULT_SHIFT_NAME: Record<string, string> = { am: 'AM', pm: 'PM', night: 'Night' };
-
 export function shiftHoursLabel(emp: Employee, shifts: Shift[]): string {
-  const name = DEFAULT_SHIFT_NAME[emp.default_shift];
-  const s = name ? shifts.find(x => x.name === name) : undefined;
-  if (!s) return 'Varies';
-  return `${hhmm(s.start_time)}-${hhmm(s.end_time)}`;
-}
-
-/** Index helpers shared by both exports. */
-function buildIndex(input: ScheduleExportInput) {
-  const assign = new Map<string, ScheduleAssignment>();
-  for (const a of input.assignments) assign.set(`${a.employee_id}-${a.date}`, a);
-  const off = new Map<string, TimeOffEntry>();
-  for (const t of input.timeOff) off.set(`${t.employee_id}-${t.date}`, t);
-  const scheduledMonths = new Set(input.assignments.map(a => a.date.slice(0, 7)));
-  return { assign, off, scheduledMonths };
-}
-
-function assignmentCell(a: ScheduleAssignment, getStationDisplay: (n: string) => StationDisplay): Cell {
-  if (a.shift_name === 'PM') {
-    const where = a.station_name ? ` · ${a.station_name}` : '';
-    return { text: 'PM', swatch: PALETTE.pm, legend: PM_LEGEND, long: `PM shift${where}` };
-  }
-  if (a.shift_name === 'Night') {
-    const where = a.station_name ? ` · ${a.station_name}` : '';
-    return { text: 'N', swatch: PALETTE.night, legend: NIGHT_LEGEND, long: `Night shift${where}` };
-  }
-  if (a.station_name) {
-    const sd = getStationDisplay(a.station_name);
-    const swatch = { bg: sd.bg, fg: sd.fg };
-    const label = sd.isAdmin ? 'Admin / supervisor desk' : a.station_name;
-    return {
-      text: sd.sheetCode,
-      swatch,
-      legend: { code: sd.sheetCode, label, swatch },
-      long: sd.isAdmin ? 'Admin (desk)' : a.station_name,
-    };
-  }
-  return { text: 'AM', swatch: PALETTE.admin, legend: AM_LEGEND, long: 'AM shift' };
-}
-
-function resolveCell(
-  emp: Employee,
-  dateStr: string,
-  idx: ReturnType<typeof buildIndex>,
-  getStationDisplay: (n: string) => StationDisplay,
-): Cell | null {
-  const a = idx.assign.get(`${emp.id}-${dateStr}`);
-  const off = idx.off.get(`${emp.id}-${dateStr}`);
-  if (off?.off_type === 'full') {
-    return { text: 'PTO', swatch: PALETTE.pto, legend: PTO_LEGEND, long: 'Paid time off' };
-  }
-  if (a) {
-    const base = assignmentCell(a, getStationDisplay);
-    if (off?.off_type === 'custom') {
-      const hours = off.start_time && off.end_time ? ` (off ${off.start_time}–${off.end_time})` : '';
-      return { ...base, text: `${base.text}½`, legend: PARTIAL_LEGEND, long: `${base.long}, partial day${hours}` };
-    }
-    return base;
-  }
-  if (off?.off_type === 'custom') {
-    return { text: 'PTO½', swatch: PALETTE.pto, legend: PARTIAL_LEGEND, long: 'Partial day off' };
-  }
-  if (emp.employment_type === 'per-diem') return null;
-  const dow = getDay(new Date(dateStr + 'T00:00:00'));
-  if (dow === 0 || dow === 6) return null;
-  // Only call it OFF once that month has actually been scheduled.
-  if (!idx.scheduledMonths.has(dateStr.slice(0, 7))) return null;
-  return { text: 'OFF', swatch: PALETTE.off, legend: OFF_LEGEND, long: 'Day off' };
+  return sheetShiftHoursLabel(emp, shifts);
 }
 
 /**
@@ -133,13 +52,7 @@ function resolveCell(
  * month already ends on a Friday or Saturday).
  */
 export function postedSheetDays(month: Date): Date[] {
-  const start = startOfMonth(month);
-  let end = endOfMonth(month);
-  const dow = getDay(end);
-  if (dow !== 5 && dow !== 6) {
-    end = addDays(end, (5 - dow + 7) % 7);
-  }
-  return eachDayOfInterval({ start, end });
+  return sheetDays(format(month, 'yyyy-MM')).map(d => new Date(d + 'T00:00:00'));
 }
 
 /** Does the posted sheet need data from the following month? */
@@ -149,7 +62,7 @@ export function postedSheetSpillMonth(month: Date): string | null {
   return last.getMonth() !== month.getMonth() ? format(last, 'yyyy-MM') : null;
 }
 
-/** Major holidays the lab marks on the sheet (observed dates not shifted). */
+/** Major holidays the lab marks on the sheet (observed dates not shifted). Used when markers can't be loaded. */
 export function labHolidays(year: number): string[] {
   const nth = (month: number, dow: number, n: number) => {
     const first = new Date(year, month, 1);
@@ -175,26 +88,61 @@ export function defaultAttestWeekends(days: Date[]): string[] {
   return sats.filter((_, i) => i % 2 === 0).map(d => format(d, 'yyyy-MM-dd'));
 }
 
+/** Months the posted sheet shows (the month, plus the spill-over month if any). */
+function sheetMonths(month: Date): string[] {
+  const spill = postedSheetSpillMonth(month);
+  return [format(month, 'yyyy-MM'), ...(spill ? [spill] : [])];
+}
+
+/** Use the extras given, or load them (each part fails soft — see loadPrintExtras). */
+async function resolveExtras(input: ScheduleExportInput): Promise<PrintExtras | null> {
+  if (input.extras !== undefined) return input.extras;
+  try {
+    return await loadPrintExtras(sheetMonths(input.month));
+  } catch {
+    return null;
+  }
+}
+
+/** Small flag glyph (the standard PDF fonts have no ⚑). */
+function drawFlag(pdf: jsPDF, x: number, y: number, h: number) {
+  const [r, g, b] = rgb(FLAG_INK);
+  pdf.setDrawColor(r, g, b);
+  pdf.setFillColor(r, g, b);
+  pdf.setLineWidth(0.7);
+  pdf.line(x, y, x, y + h);
+  pdf.triangle(x, y, x + h * 0.7, y + h * 0.25, x, y + h * 0.5, 'F');
+}
+
 // ─────────────────────────── Posted sheet ───────────────────────────
 
-const ROLE_GROUPS: { role: Employee['role']; title: string; bar: string }[] = [
-  { role: 'admin', title: 'SUPERVISORS', bar: 'SUPERVISORS' },
-  { role: 'cls', title: 'CLS', bar: 'CLS' },
-  { role: 'mlt', title: 'MLT', bar: 'MLT' },
-];
+/**
+ * Draw and save the posted sheet. Returns a promise because, unless `input.extras` is given,
+ * it first loads the latest post and the markers.
+ */
+export async function exportPostedSchedulePdf(input: ScheduleExportInput): Promise<void> {
+  const extras = await resolveExtras(input);
+  drawPostedSchedulePdf(input, extras);
+}
 
-type Item =
-  | { kind: 'bar'; label: string }
-  | { kind: 'row'; emp: Employee };
-
-export function exportPostedSchedulePdf(input: ScheduleExportInput): void {
+function drawPostedSchedulePdf(input: ScheduleExportInput, extras: PrintExtras | null): void {
   const pdf = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'letter' });
   const W = pdf.internal.pageSize.getWidth();
   const H = pdf.internal.pageSize.getHeight();
   const M = 18;
-  const idx = buildIndex(input);
-  const days = postedSheetDays(input.month);
-  const monthNum = input.month.getMonth();
+  const monthKey = format(input.month, 'yyyy-MM');
+  const years = [...new Set([input.month.getFullYear(), input.month.getFullYear() + (input.month.getMonth() === 11 ? 1 : 0)])];
+  const sheet = buildPostedSheet({
+    month: monthKey,
+    employees: input.employees,
+    shifts: input.shifts,
+    assignments: input.assignments,
+    timeOff: input.timeOff,
+    getStationDisplay: input.getStationDisplay,
+    extras,
+    fallbackHolidays: years.flatMap(labHolidays),
+  });
+  const days = sheet.days;
 
   const nameW = 86;
   const hoursW = 30;
@@ -214,10 +162,8 @@ export function exportPostedSchedulePdf(input: ScheduleExportInput): void {
   const MIN_ROW = 17; // fits two lines of 7pt text (hours, long codes)
   const MAX_ROW = 26;
 
-  const isWeekend = (d: Date) => getDay(d) === 0 || getDay(d) === 6;
-  const attest = new Set(input.attestWeekends ?? defaultAttestWeekends(days));
-  const holidays = new Set(input.holidays ?? [...new Set(days.map(d => d.getFullYear()))].flatMap(labHolidays));
-  const holidaysShown = days.some(d => holidays.has(format(d, 'yyyy-MM-dd')));
+  const weekend = (d: string) => { const w = new Date(d + 'T00:00:00').getDay(); return w === 0 || w === 6; };
+  const dowOf = (d: string) => new Date(d + 'T00:00:00').getDay();
 
   const setFill = (hex: string) => { const [r, g, b] = rgb(hex); pdf.setFillColor(r, g, b); };
   const setDraw = (hex: string) => { const [r, g, b] = rgb(hex); pdf.setDrawColor(r, g, b); };
@@ -226,7 +172,7 @@ export function exportPostedSchedulePdf(input: ScheduleExportInput): void {
   /** Centered text that wraps to two lines when it doesn't fit (never below 7pt). */
   const drawCellText = (text: string, cx: number, cy: number, maxW: number, size: number) => {
     pdf.setFontSize(size);
-    const stack = text.startsWith('AM '); // "AM" over "C"/"H", like the paper sheet
+    const stack = text.startsWith('AM ') || text.startsWith('TRN '); // "AM" over "C", "TRN" over "M", like the paper sheet
     if (!stack && (pdf.getTextWidth(text) <= maxW || (!text.includes(' ') && !text.includes('-')))) {
       pdf.text(text, cx, cy + size * 0.35, { align: 'center' });
       return;
@@ -259,26 +205,36 @@ export function exportPostedSchedulePdf(input: ScheduleExportInput): void {
   };
 
   const drawDateHeader = () => {
-    // Markers row: ATTEST spans the Sat–Sun pair; holidays get an asterisk.
+    // Markers row: ATTEST spans the Sat–Sun pair; flag days get a flag (+ label); holidays an asterisk.
     const my = tableTop;
-    pdf.setFont('helvetica', 'bold');
-    days.forEach((d, i) => {
+    sheet.markers.forEach((m, i) => {
       const x = dayX0 + i * dayW;
-      const ds = format(d, 'yyyy-MM-dd');
-      if (attest.has(ds)) {
-        const span = days[i + 1] && getDay(days[i + 1]) === 0 ? 2 : 1;
-        setFill(UI_COLORS.weekend);
+      const spill = m.date.slice(0, 7) !== monthKey;
+      if (m.attest === 'start') {
+        const span = m.attestSpan || 1;
+        setFill(ATTEST_SWATCH.bg);
         setDraw('#374151');
         pdf.setLineWidth(0.6);
         pdf.rect(x, my, dayW * span, markerH, 'FD');
-        setText('#111827');
-        pdf.setFontSize(7);
+        setText(ATTEST_SWATCH.fg);
+        pdf.setFont('helvetica', 'bold');
+        pdf.setFontSize(span > 1 ? 7 : 5.5);
         pdf.text('ATTEST', x + (dayW * span) / 2, my + markerH / 2 + 2.5, { align: 'center' });
       }
-      if (holidays.has(ds)) {
-        setText(d.getMonth() !== monthNum ? '#6b7280' : '#111827');
+      if (m.flag !== null) {
+        drawFlag(pdf, x + 2, my + 1.5, markerH - 3);
+        if (m.flag) {
+          setText(FLAG_INK);
+          pdf.setFont('helvetica', 'bold');
+          pdf.setFontSize(5.5);
+          pdf.text(m.flag, x + 2 + markerH * 0.6, my + markerH / 2 + 2, { maxWidth: dayW * 2.5 });
+        }
+      }
+      if (m.holiday) {
+        setText(spill ? '#6b7280' : '#111827');
+        pdf.setFont('helvetica', 'bold');
         pdf.setFontSize(13);
-        pdf.text('*', x + dayW / 2, my + markerH - 0.5, { align: 'center' });
+        pdf.text('*', x + dayW - 3.5, my + markerH - 0.5, { align: 'center' });
       }
     });
     const y1 = tableTop + markerH;
@@ -298,8 +254,9 @@ export function exportPostedSchedulePdf(input: ScheduleExportInput): void {
 
     days.forEach((d, i) => {
       const x = dayX0 + i * dayW;
-      const spill = d.getMonth() !== monthNum;
-      setFill(isWeekend(d) ? UI_COLORS.weekend : '#ffffff');
+      const date = new Date(d + 'T00:00:00');
+      const spill = d.slice(0, 7) !== monthKey;
+      setFill(weekend(d) ? UI_COLORS.weekend : '#ffffff');
       setDraw('#9aa1ab');
       pdf.setLineWidth(0.4);
       pdf.rect(x, y1, dayW, headRowH, 'FD');
@@ -307,9 +264,9 @@ export function exportPostedSchedulePdf(input: ScheduleExportInput): void {
       setText(spill ? '#9ca3af' : '#111827');
       pdf.setFont('helvetica', 'bold');
       pdf.setFontSize(7);
-      pdf.text(format(d, 'EEE'), x + dayW / 2, y1 + headRowH / 2 + 2.5, { align: 'center' });
+      pdf.text(format(date, 'EEE'), x + dayW / 2, y1 + headRowH / 2 + 2.5, { align: 'center' });
       pdf.setFontSize(8.5);
-      pdf.text(format(d, 'd'), x + dayW / 2, y2 + headRowH / 2 + 3, { align: 'center' });
+      pdf.text(format(date, 'd'), x + dayW / 2, y2 + headRowH / 2 + 3, { align: 'center' });
     });
     return y2 + headRowH;
   };
@@ -320,8 +277,8 @@ export function exportPostedSchedulePdf(input: ScheduleExportInput): void {
     pdf.setLineWidth(1.1);
     days.forEach((d, i) => {
       const x = dayX0 + i * dayW;
-      if (getDay(d) === 6) pdf.line(x, yTop, x, yBottom);
-      if (getDay(d) === 0) pdf.line(x + dayW, yTop, x + dayW, yBottom);
+      if (dowOf(d) === 6) pdf.line(x, yTop, x, yBottom);
+      if (dowOf(d) === 0) pdf.line(x + dayW, yTop, x + dayW, yBottom);
     });
     // Frame
     pdf.setLineWidth(0.9);
@@ -329,7 +286,7 @@ export function exportPostedSchedulePdf(input: ScheduleExportInput): void {
     pdf.line(dayX0, tableTop + markerH, dayX0, yBottom);
   };
 
-  const drawFooter = (used: Map<string, { code: string; label: string; swatch: Swatch }>) => {
+  const drawFooter = (used: LegendEntry[]) => {
     const y = footerTop;
     const h = footerH;
     setDraw('#111827');
@@ -342,17 +299,17 @@ export function exportPostedSchedulePdf(input: ScheduleExportInput): void {
     pdf.setFont('helvetica', 'bold');
     pdf.setFontSize(9);
     pdf.text('LEGEND', M + 8, y + 13);
-    const entries = [...used.values()].sort((a, b) => {
-      const ai = LEGEND_ORDER.indexOf(a.code); const bi = LEGEND_ORDER.indexOf(b.code);
-      return (ai === -1 ? 50 : ai) - (bi === -1 ? 50 : bi) || a.code.localeCompare(b.code);
-    });
-    if (holidaysShown) entries.push({ code: '*', label: 'Holiday', swatch: PALETTE.off });
+    const entries: (LegendEntry & { glyph?: 'flag' })[] = [...used];
+    if (sheet.attestShown) entries.push({ code: 'ATTEST', label: 'Attest weekend', swatch: ATTEST_SWATCH });
+    if (sheet.flagsShown) entries.push({ code: '', label: 'Flag day', swatch: PALETTE.off, glyph: 'flag' });
+    if (sheet.holidaysShown) entries.push({ code: '*', label: 'Holiday', swatch: PALETTE.off });
     const cols = 3;
+    const perCol = 5;
     const colW = (legW - 16) / cols;
     const rowH = 13.5;
     entries.forEach((e, i) => {
-      const col = Math.floor(i / 5);
-      const row = i % 5;
+      const col = Math.floor(i / perCol);
+      const row = i % perCol;
       if (col >= cols) return;
       const ex = M + 8 + col * colW;
       const ey = y + 20 + row * rowH;
@@ -360,17 +317,21 @@ export function exportPostedSchedulePdf(input: ScheduleExportInput): void {
       setDraw(e.swatch.border ?? '#9aa1ab');
       pdf.setLineWidth(0.5);
       pdf.rect(ex, ey, 28, 11, 'FD');
-      setText(e.swatch.fg);
-      pdf.setFont('helvetica', 'bold');
-      pdf.setFontSize(7);
-      pdf.text(e.code, ex + 14, ey + 7.8, { align: 'center' });
+      if (e.glyph === 'flag') {
+        drawFlag(pdf, ex + 11, ey + 1.5, 8);
+      } else {
+        setText(e.swatch.fg);
+        pdf.setFont('helvetica', 'bold');
+        pdf.setFontSize(e.code.length > 4 ? 5.5 : 7);
+        pdf.text(e.code, ex + 14, ey + 7.8, { align: 'center' });
+      }
       setText('#111827');
       pdf.setFont('helvetica', 'normal');
       pdf.setFontSize(7.5);
       pdf.text(e.label, ex + 32, ey + 8, { maxWidth: colW - 36 });
     });
 
-    // NOTES AND COMMENTS
+    // NOTES AND COMMENTS (from the latest post)
     const notesX = M + legW + 10;
     const notesW = 236;
     setDraw('#111827');
@@ -380,14 +341,18 @@ export function exportPostedSchedulePdf(input: ScheduleExportInput): void {
     pdf.setFont('helvetica', 'bold');
     pdf.setFontSize(8);
     pdf.text('NOTES AND COMMENTS', notesX + notesW / 2, y + 12, { align: 'center' });
-    setDraw('#6b7280');
-    pdf.setLineWidth(0.5);
+    pdf.setFont('helvetica', 'normal');
+    pdf.setFontSize(7.5);
+    const noteLines = sheet.notes.flatMap(n => pdf.splitTextToSize(n, notesW - 16) as string[]).slice(0, 4);
     for (let i = 0; i < 4; i++) {
       const ly = y + 30 + i * 17;
+      if (noteLines[i]) { setText('#111827'); pdf.text(noteLines[i], notesX + 8, ly - 3); }
+      setDraw('#6b7280');
+      pdf.setLineWidth(0.5);
       pdf.line(notesX + 8, ly, notesX + notesW - 8, ly);
     }
 
-    // POSTED DATE/INITIALS (yellow box, left blank to fill by hand)
+    // POSTED DATE/INITIALS (yellow box, filled from the latest post; blank to fill by hand otherwise)
     const postX = notesX + notesW + 10;
     const postW = W - M - postX;
     setText('#111827');
@@ -399,28 +364,21 @@ export function exportPostedSchedulePdf(input: ScheduleExportInput): void {
     pdf.line(postX + 6, y + 23, postX + postW - 6, y + 23);
     setFill('#fff176');
     pdf.rect(postX + 6, y + 32, postW - 12, 40, 'FD');
+    if (sheet.posted) {
+      setText('#111827');
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(11);
+      pdf.text(sheet.posted.text, postX + postW / 2, y + 50, { align: 'center' });
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(7.5);
+      pdf.text(sheet.posted.version, postX + postW / 2, y + 63, { align: 'center' });
+    }
   };
 
   let firstPage = true;
 
-  for (const group of ROLE_GROUPS) {
-    const emps = input.employees.filter(e => e.role === group.role);
-    if (emps.length === 0) continue;
-    const am = emps.filter(e => e.default_shift === 'am' || e.default_shift === 'floater');
-    const pmNight = [
-      ...emps.filter(e => e.default_shift === 'pm'),
-      ...emps.filter(e => e.default_shift === 'night'),
-    ];
-    const items: Item[] = [];
-    if (am.length) {
-      items.push({ kind: 'bar', label: `${group.bar} (AM)` });
-      for (const emp of am) items.push({ kind: 'row', emp });
-    }
-    if (pmNight.length) {
-      items.push({ kind: 'bar', label: `${group.bar} (PM/NIGHT)` });
-      for (const emp of pmNight) items.push({ kind: 'row', emp });
-    }
-
+  for (const group of sheet.groups) {
+    const items = group.items;
     const bars = items.filter(i => i.kind === 'bar').length;
     const rows = items.length - bars;
     // Row height comes from the headcount so a whole role group fits one page.
@@ -435,7 +393,7 @@ export function exportPostedSchedulePdf(input: ScheduleExportInput): void {
     };
 
     let y = startPage();
-    let used = new Map<string, { code: string; label: string; swatch: Swatch }>();
+    let used = new Map<string, LegendEntry>();
     let lastBar = '';
     let pageBars: { y: number; label: string }[] = [];
 
@@ -454,7 +412,8 @@ export function exportPostedSchedulePdf(input: ScheduleExportInput): void {
       drawWeekendRules(tableTop + markerH, y);
       // Section bars run uninterrupted across the sheet, over the weekend rules.
       for (const b of pageBars) paintBar(b.y, b.label);
-      drawFooter(used);
+      const order = group.legend.map(l => l.code);
+      drawFooter([...used.values()].sort((a, b) => order.indexOf(a.code) - order.indexOf(b.code)));
     };
 
     const drawBar = (label: string) => {
@@ -463,7 +422,7 @@ export function exportPostedSchedulePdf(input: ScheduleExportInput): void {
       y += barH;
     };
 
-    for (const item of items) {
+    for (const item of items as SheetItem[]) {
       const h = item.kind === 'bar' ? barH : rowH;
       if (y + h > tableBottom) {
         finishPage();
@@ -494,18 +453,22 @@ export function exportPostedSchedulePdf(input: ScheduleExportInput): void {
         pdf.text(ln, tableX + 3, y + rowH / 2 - ((nameLines.length - 1) * nlh) / 2 + i * nlh + 3);
       });
       pdf.setFontSize(7);
-      drawCellText(shiftHoursLabel(emp, input.shifts), tableX + nameW + hoursW / 2, y + rowH / 2, hoursW - 2, 7);
+      drawCellText(item.hours, tableX + nameW + hoursW / 2, y + rowH / 2, hoursW - 2, 7);
 
       // Day cells
-      days.forEach((d, i) => {
+      item.cells.forEach((cell, i) => {
         const x = dayX0 + i * dayW;
-        const dateStr = format(d, 'yyyy-MM-dd');
-        const cell = resolveCell(emp, dateStr, idx, input.getStationDisplay);
-        setFill(cell ? cell.swatch.bg : isWeekend(d) ? UI_COLORS.weekend : '#ffffff');
+        setFill(cell ? cell.swatch.bg : weekend(days[i]) ? UI_COLORS.weekend : '#ffffff');
         setDraw('#9aa1ab');
         pdf.setLineWidth(0.4);
         pdf.rect(x, y, dayW, rowH, 'FD');
         if (!cell) return;
+        if (cell.dashed) {
+          setDraw(cell.swatch.border ?? cell.swatch.fg);
+          pdf.setLineDashPattern([1.5, 1.2], 0);
+          pdf.rect(x + 1.2, y + 1.2, dayW - 2.4, rowH - 2.4);
+          pdf.setLineDashPattern([], 0);
+        }
         used.set(cell.legend.code, cell.legend);
         setText(cell.swatch.fg);
         pdf.setFont('helvetica', 'bold');
@@ -523,22 +486,39 @@ export function exportPostedSchedulePdf(input: ScheduleExportInput): void {
     pdf.text('No employees to show.', M, tableTop + 20);
   }
 
-  pdf.save(`schedule-posted-${format(input.month, 'yyyy-MM')}.pdf`);
+  pdf.save(`schedule-posted-${monthKey}.pdf`);
 }
 
 // ─────────────────────────── Personal schedules ───────────────────────────
 
+/**
+ * Draw and save one portrait page per employee. Returns the page count straight away; the
+ * file is saved once the latest post has loaded (unless `input.extras` is given).
+ */
 export function exportPersonalSchedulesPdf(input: ScheduleExportInput): number {
+  const pages = input.employees.length;
+  const draw = (extras: PrintExtras | null) => drawPersonalSchedulesPdf(input, extras);
+  if (input.extras !== undefined) draw(input.extras);
+  else resolveExtras(input).then(draw).catch(err => console.error('PDF export error:', err));
+  return pages;
+}
+
+function drawPersonalSchedulesPdf(input: ScheduleExportInput, extras: PrintExtras | null): number {
   const pdf = new jsPDF({ orientation: 'portrait', unit: 'pt', format: 'letter' });
   const W = pdf.internal.pageSize.getWidth();
   const H = pdf.internal.pageSize.getHeight();
   const M = 36;
-  const idx = buildIndex(input);
-  const monthStart = startOfMonth(input.month);
-  const monthEnd = endOfMonth(input.month);
-  const gridDays = eachDayOfInterval({ start: startOfWeek(monthStart), end: endOfWeek(monthEnd) });
-  const weeks = gridDays.length / 7;
   const monthKey = format(input.month, 'yyyy-MM');
+  const idx = buildSheetIndex(input.assignments, input.timeOff);
+  const [yy, mm] = monthKey.split('-').map(Number);
+  const first = new Date(yy, mm - 1, 1);
+  const last = new Date(yy, mm, 0);
+  const gridStart = addDays(first, -first.getDay());
+  const gridEnd = addDays(last, 6 - last.getDay());
+  const gridDays: Date[] = [];
+  for (let d = gridStart; d <= gridEnd; d = addDays(d, 1)) gridDays.push(d);
+  const weeks = gridDays.length / 7;
+  const posted = postedBox(extras?.post);
 
   const setFill = (hex: string) => { const [r, g, b] = rgb(hex); pdf.setFillColor(r, g, b); };
   const setDraw = (hex: string) => { const [r, g, b] = rgb(hex); pdf.setDrawColor(r, g, b); };
@@ -551,13 +531,8 @@ export function exportPersonalSchedulesPdf(input: ScheduleExportInput): number {
     if (pages > 0) pdf.addPage();
     pages++;
 
-    const mine = input.assignments.filter(a => a.employee_id === emp.id && a.date.startsWith(monthKey));
-    const shiftsWorked = mine.length;
-    const hours = shiftsWorked * 8;
-    // Same definition as the month view's "Wknd days" column.
-    const weekend = weekendDaysWorked(mine.map(a => a.date));
-    const ptoDays = input.timeOff.filter(t => t.employee_id === emp.id && t.date.startsWith(monthKey) && t.off_type === 'full').length;
-    const partialDays = input.timeOff.filter(t => t.employee_id === emp.id && t.date.startsWith(monthKey) && t.off_type === 'custom').length;
+    const summary = personalSummary(emp, monthKey, input.assignments, input.timeOff);
+    const weekRows = personalWeeks(emp, monthKey, input.assignments, input.timeOff);
 
     // Title
     setText('#111827');
@@ -571,13 +546,25 @@ export function exportPersonalSchedulesPdf(input: ScheduleExportInput): number {
       `${format(input.month, 'MMMM yyyy')} schedule  ·  ${ROLE_LABEL[emp.role] ?? emp.role.toUpperCase()}  ·  ${shiftHoursLabel(emp, input.shifts)}`,
       M, M + 34,
     );
+    if (posted) {
+      const label = `Posted ${posted.date} · ${posted.initials} · v${posted.version.replace('Version ', '')}`;
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(9);
+      const tw = pdf.getTextWidth(label) + 12;
+      setFill('#ffe45c');
+      setDraw('#111827');
+      pdf.setLineWidth(0.6);
+      pdf.rect(W - M - tw, M + 2, tw, 16, 'FD');
+      setText('#111827');
+      pdf.text(label, W - M - tw / 2, M + 13, { align: 'center' });
+    }
 
     // Summary line
-    const summary = [
-      `Shifts: ${shiftsWorked}`,
-      `Hours: ${hours}`,
-      `Weekend days worked: ${weekend.count}${weekend.count ? ` (${weekend.label})` : ''}`,
-      `PTO: ${ptoDays} day${ptoDays === 1 ? '' : 's'}${partialDays ? ` + ${partialDays} partial` : ''}`,
+    const line = [
+      `Shifts: ${summary.shifts}`,
+      `Hours: ${summary.hours}`,
+      `Weekend days worked: ${summary.weekend.count}${summary.weekend.count ? ` (${summary.weekend.label})` : ''}`,
+      `Leave: ${summary.leaveText}${summary.partialDays ? ` + ${summary.partialDays} partial` : ''}`,
     ].join('     ');
     setFill('#f3f4f6');
     pdf.rect(M, M + 44, W - 2 * M, 22, 'F');
@@ -586,17 +573,18 @@ export function exportPersonalSchedulesPdf(input: ScheduleExportInput): number {
     // Shrink a little if a long weekend list would run past the band.
     let summarySize = 10.5;
     pdf.setFontSize(summarySize);
-    while (summarySize > 8 && pdf.getTextWidth(summary) > W - 2 * M - 16) {
+    while (summarySize > 8 && pdf.getTextWidth(line) > W - 2 * M - 16) {
       summarySize -= 0.5;
       pdf.setFontSize(summarySize);
     }
-    pdf.text(summary, M + 8, M + 58.5);
+    pdf.text(line, M + 8, M + 58.5);
 
     // Calendar grid
     const gridTop = M + 80;
     const colW = (W - 2 * M) / 7;
     const headH = 18;
-    const cellH = Math.min(100, (H - M - 30 - gridTop - headH) / weeks);
+    const weekTableH = 18 + weekRows.length * 14 + 6;
+    const cellH = Math.min(92, (H - M - 30 - gridTop - headH - weekTableH - 10) / weeks);
     ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].forEach((dn, i) => {
       const x = M + i * colW;
       setFill(i === 0 || i === 6 ? UI_COLORS.weekend : '#ffffff');
@@ -627,8 +615,14 @@ export function exportPersonalSchedulesPdf(input: ScheduleExportInput): number {
       pdf.setFontSize(10);
       pdf.text(format(d, 'd'), x + 5, y + 13);
 
-      const cell = resolveCell(emp, format(d, 'yyyy-MM-dd'), idx, input.getStationDisplay);
+      const cell = resolveSheetCell(emp, format(d, 'yyyy-MM-dd'), idx, input.getStationDisplay);
       if (!cell) return;
+      if (wknd && (cell.kind === 'station' || cell.kind === 'pm' || cell.kind === 'night' || cell.kind === 'am' || cell.kind === 'activity')) {
+        // Boxed days are working weekends.
+        setDraw('#111827');
+        pdf.setLineWidth(1.4);
+        pdf.rect(x + 2, y + 2, colW - 4, cellH - 4);
+      }
       const chipW = Math.min(colW - 16, 52);
       const chipH = 18;
       const cx = x + (colW - chipW) / 2;
@@ -636,7 +630,9 @@ export function exportPersonalSchedulesPdf(input: ScheduleExportInput): number {
       setFill(cell.swatch.bg);
       setDraw(cell.swatch.border ?? cell.swatch.bg);
       pdf.setLineWidth(0.6);
+      if (cell.dashed) pdf.setLineDashPattern([1.5, 1.2], 0);
       pdf.rect(cx, cy, chipW, chipH, 'FD');
+      pdf.setLineDashPattern([], 0);
       setText(cell.swatch.fg);
       pdf.setFont('helvetica', 'bold');
       pdf.setFontSize(10);
@@ -649,10 +645,35 @@ export function exportPersonalSchedulesPdf(input: ScheduleExportInput): number {
       lines.forEach((ln, li) => pdf.text(ln, x + colW / 2, cy + chipH + 10 + li * 9, { align: 'center' }));
     });
 
+    // Weekly table: hours are flagged only in full, leave-free weeks.
+    const tY = gridTop + headH + weeks * cellH + 12;
+    const tW = W - 2 * M;
+    const cols = [0, 0.3, 0.42, 0.54, 0.68];
+    const heads = ['Week', 'Shifts', 'Hours', 'Leave', 'Note'];
+    setFill('#eef0f3');
+    pdf.rect(M, tY, tW, 16, 'F');
+    setText('#111827');
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(8.5);
+    heads.forEach((hd, i) => pdf.text(hd, M + 6 + cols[i] * tW, tY + 11));
+    weekRows.forEach((w, r) => {
+      const ry = tY + 16 + r * 14;
+      setDraw('#d5d9df');
+      pdf.setLineWidth(0.4);
+      pdf.line(M, ry, M + tW, ry);
+      pdf.setFont('helvetica', 'normal');
+      setText('#111827');
+      const note = w.flag ? w.flagText : w.partialWeek ? 'part week' : w.leaveDays || w.partialDays ? 'includes leave' : '';
+      [w.label, String(w.shifts), String(w.hours), w.leaveText, note].forEach((v, i) => {
+        if (i === 4 && w.flag) { pdf.setFont('helvetica', 'bold'); setText('#7a4a00'); }
+        pdf.text(v, M + 6 + cols[i] * tW, ry + 10);
+      });
+    });
+
     setText('#6b7280');
     pdf.setFont('helvetica', 'normal');
     pdf.setFontSize(8);
-    pdf.text(`Printed ${format(new Date(), 'MMM d, yyyy')}. Hours count 8 per shift. Check the posted schedule for last-minute changes.`, M, H - M);
+    pdf.text(`Printed ${format(new Date(), 'MMM d, yyyy')}. Hours count ${HOURS_PER_SHIFT} per shift. Boxed days are working weekends. Check the posted schedule for last-minute changes.`, M, H - M);
   }
 
   if (pages === 0) {

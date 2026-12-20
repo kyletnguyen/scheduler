@@ -5,7 +5,8 @@ import toast from 'react-hot-toast';
 const links = [
   { to: '/', label: 'Schedule' },
   { to: '/employees', label: 'Employees' },
-  { to: '/stations', label: 'Stations' },
+  { to: '/stations', label: 'Stations & codes' },
+  { to: '/rules', label: 'Rules' },
   { to: '/send', label: 'Post & send' },
   { to: '/help', label: 'Help & Guide' },
 ];
@@ -38,9 +39,9 @@ export default function Sidebar() {
           <NavLink
             key={link.to}
             to={link.to}
-            end
+            end={link.to === '/'}
             className={({ isActive }) =>
-              `block px-3 py-2 rounded text-sm ${
+              `flex items-center min-h-[44px] px-3 rounded text-sm ${
                 isActive ? 'bg-gray-700 text-white font-medium' : 'text-gray-400 hover:text-white hover:bg-gray-800'
               }`
             }

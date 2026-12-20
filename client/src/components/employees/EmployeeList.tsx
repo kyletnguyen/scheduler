@@ -5,9 +5,10 @@ import { useSchedule } from '../../hooks/useSchedule';
 import { useTimeOff } from '../../hooks/useTimeOff';
 import { useStations } from '../../hooks/useStations';
 import EmployeeForm from './EmployeeForm';
-import EmployeeModal from './EmployeeModal';
+import { Link, useNavigate } from 'react-router-dom';
 import type { Employee, DefaultShift } from '../../types';
-import { buildStationStyleMap, getStationStyle } from '../../utils/stationStyles';
+import { buildStationStyleMap, chipStyle, getStationStyle } from '../../utils/stationStyles';
+import { mixFromQualifications } from '../../utils/stationMix';
 import toast from 'react-hot-toast';
 
 const typeColors: Record<string, string> = {
@@ -69,7 +70,7 @@ export default function EmployeeList() {
   const { data: timeOffNextMonth } = useTimeOff({ month: nextMonth });
 
   const [showAddForm, setShowAddForm] = useState(false);
-  const [modalEmployee, setModalEmployee] = useState<Employee | null>(null);
+  const navigate = useNavigate();
   const [expandedEmp, setExpandedEmp] = useState<number | null>(null);
 
   const scheduleMonth = format(new Date(), 'yyyy-MM');
@@ -149,7 +150,7 @@ export default function EmployeeList() {
             <button
               key={s}
               onClick={() => setFilterShift(filterShift === s ? '' : s)}
-              className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition-colors ${
+              className={`px-2.5 py-1 rounded-full text-xs font-medium transition-colors ${
                 filterShift === s ? shiftColors[s] + ' ring-2 ring-offset-1 ring-gray-400' : 'bg-gray-100 text-gray-500 hover:bg-gray-200'
               }`}
             >
@@ -164,7 +165,7 @@ export default function EmployeeList() {
             <button
               key={r}
               onClick={() => setFilterRole(filterRole === r ? '' : r)}
-              className={`px-2.5 py-1 rounded-full text-[11px] font-medium uppercase transition-colors ${
+              className={`px-2.5 py-1 rounded-full text-xs font-medium uppercase transition-colors ${
                 filterRole === r ? roleColors[r] + ' ring-2 ring-offset-1 ring-gray-400' : 'bg-gray-100 text-gray-500 hover:bg-gray-200'
               }`}
             >
@@ -179,7 +180,7 @@ export default function EmployeeList() {
             <button
               key={t}
               onClick={() => setFilterType(filterType === t ? '' : t)}
-              className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition-colors ${
+              className={`px-2.5 py-1 rounded-full text-xs font-medium transition-colors ${
                 filterType === t ? typeColors[t] + ' ring-2 ring-offset-1 ring-gray-400' : 'bg-gray-100 text-gray-500 hover:bg-gray-200'
               }`}
             >
@@ -192,7 +193,7 @@ export default function EmployeeList() {
           {/* PTO filter */}
           <button
             onClick={() => setFilterPTO(!filterPTO)}
-            className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition-colors ${
+            className={`px-2.5 py-1 rounded-full text-xs font-medium transition-colors ${
               filterPTO ? 'bg-red-100 text-red-700 ring-2 ring-offset-1 ring-gray-400' : 'bg-gray-100 text-gray-500 hover:bg-gray-200'
             }`}
           >
@@ -202,13 +203,13 @@ export default function EmployeeList() {
           {hasActiveFilters && (
             <button
               onClick={() => { setSearch(''); setFilterShift(''); setFilterRole(''); setFilterType(''); setFilterPTO(false); }}
-              className="px-2 py-1 text-[11px] text-gray-400 hover:text-gray-600"
+              className="px-2 py-1 text-xs text-gray-400 hover:text-gray-600"
             >
               Clear all
             </button>
           )}
 
-          <span className="ml-auto text-[11px] text-gray-400">
+          <span className="ml-auto text-xs text-gray-400">
             {filteredEmployees.length}{hasActiveFilters ? ` of ${employees?.length ?? 0}` : ''} employee{filteredEmployees.length !== 1 ? 's' : ''}
           </span>
         </div>
@@ -229,34 +230,35 @@ export default function EmployeeList() {
             {filteredEmployees.map((emp) => (
             <React.Fragment key={emp.id}>
               <tr
-                onClick={() => setModalEmployee(emp)}
+                onClick={() => navigate(`/employees/${emp.id}`)}
                 className="border-b last:border-0 hover:bg-blue-50/50 cursor-pointer transition-colors"
               >
                 <td className="px-4 py-3 font-medium text-gray-900">
-                  <button
-                    onClick={(e) => { e.stopPropagation(); setExpandedEmp(expandedEmp === emp.id ? null : emp.id); }}
-                    className="hover:text-blue-600 hover:underline transition-colors text-left"
+                  <Link
+                    to={`/employees/${emp.id}`}
+                    onClick={(e) => e.stopPropagation()}
+                    className="inline-flex items-center min-h-[44px] text-gray-900 hover:text-blue-700 hover:underline"
                   >
                     {emp.name}
-                  </button>
+                  </Link>
                   {!emp.email && (
                     <span
-                      className="ml-2 align-middle inline-flex items-center px-1.5 py-0.5 rounded border border-gray-300 bg-white text-xs font-normal text-gray-600"
-                      title="No email address — this person can't be sent a personal schedule. Click the row to add one."
+                      className="ml-2 align-middle inline-flex items-center gap-0.5 px-1 rounded border border-dashed border-gray-400 text-xs font-normal text-gray-600"
+                      title="No email address — this person gets a printed schedule. Open the profile to add one."
                     >
-                      no email
+                      <span aria-hidden>✉</span>none<span className="sr-only"> (no email address)</span>
                     </span>
                   )}
                 </td>
                 <td className="px-4 py-3">
                   <div className="flex gap-1.5">
-                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${typeColors[emp.employment_type]}`}>
+                    <span className={`px-2 py-0.5 rounded-full text-xs font-medium ${typeColors[emp.employment_type]}`}>
                       {emp.employment_type}
                     </span>
-                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${shiftColors[emp.default_shift]}`}>
+                    <span className={`px-2 py-0.5 rounded-full text-xs font-medium ${shiftColors[emp.default_shift]}`}>
                       {emp.default_shift === 'am' ? 'AM' : emp.default_shift === 'pm' ? 'PM' : emp.default_shift.charAt(0).toUpperCase() + emp.default_shift.slice(1)}
                     </span>
-                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-medium uppercase ${roleColors[emp.role] ?? 'bg-gray-100 text-gray-800'}`}>
+                    <span className={`px-2 py-0.5 rounded-full text-xs font-medium uppercase ${roleColors[emp.role] ?? 'bg-gray-100 text-gray-800'}`}>
                       {emp.role}
                     </span>
                   </div>
@@ -267,42 +269,58 @@ export default function EmployeeList() {
                     {timeOffByEmployee.get(emp.id) && (
                       <div className="flex flex-wrap gap-1">
                         {timeOffByEmployee.get(emp.id)!.slice(0, 3).map((date) => (
-                          <span key={date} className="bg-red-100 text-red-700 text-[9px] px-1.5 py-0.5 rounded">
+                          <span key={date} className="bg-red-100 text-red-700 text-xs px-1.5 py-0.5 rounded">
                             {format(new Date(date + 'T00:00:00'), 'MMM d')}
                           </span>
                         ))}
                         {(timeOffByEmployee.get(emp.id)!.length ?? 0) > 3 && (
-                          <span className="text-[9px] text-gray-400">+{timeOffByEmployee.get(emp.id)!.length - 3} more</span>
+                          <span className="text-xs text-gray-400">+{timeOffByEmployee.get(emp.id)!.length - 3} more</span>
                         )}
                       </div>
                     )}
                     {summarizeConstraints(emp).length > 0 && (
                       <div className="flex flex-wrap gap-1">
                         {summarizeConstraints(emp).map((tag, i) => (
-                          <span key={i} className="bg-blue-50 text-blue-700 text-[9px] px-1.5 py-0.5 rounded">
+                          <span key={i} className="bg-blue-50 text-blue-700 text-xs px-1.5 py-0.5 rounded">
                             {tag}
                           </span>
                         ))}
                       </div>
                     )}
-                    {emp.stations && emp.stations.length > 0 && (
-                      <div className="flex flex-wrap gap-1">
-                        {emp.stations.map((s, i) => (
-                          <span key={s.id} className={`text-[9px] px-1.5 py-0.5 rounded ${i === 0 ? 'bg-green-200 text-green-800 font-medium' : 'bg-green-50 text-green-700'}`}>
-                            <span className="font-bold mr-0.5">{i + 1}.</span>{s.name}
-                          </span>
-                        ))}
-                      </div>
-                    )}
+                    {emp.stations && emp.stations.length > 0 && (() => {
+                      const m = mixFromQualifications(emp.stations);
+                      const desk = m.desk ? emp.stations.find(s => s.id === m.desk!.stationId) : undefined;
+                      return (
+                        <div className="flex flex-wrap gap-1" aria-label="Station mix">
+                          {m.bench.map(e => {
+                            const s = emp.stations.find(x => x.id === e.stationId)!;
+                            const style = stationStyleMap[s.name] ?? getStationStyle(s.name, stationsData);
+                            return (
+                              <span key={s.id} className="text-xs px-1.5 py-0.5 rounded font-semibold" style={chipStyle(style)} title={`${s.name}: ${e.pct}% of bench days`}>
+                                {style.code} {e.pct}%
+                              </span>
+                            );
+                          })}
+                          {desk && <span className="text-xs px-1.5 py-0.5 rounded border border-gray-300 text-gray-700" title="Admin desk days, not part of the bench mix">+ desk</span>}
+                        </div>
+                      );
+                    })()}
                     {!timeOffByEmployee.get(emp.id) && summarizeConstraints(emp).length === 0 && (!emp.stations || emp.stations.length === 0) && (
-                      <span className="text-[9px] text-gray-300">Click to configure</span>
+                      <span className="text-xs text-gray-300">Click to configure</span>
                     )}
                   </div>
                 </td>
                 <td className="px-4 py-3 text-right">
                   <button
+                    onClick={(e) => { e.stopPropagation(); setExpandedEmp(expandedEmp === emp.id ? null : emp.id); }}
+                    aria-expanded={expandedEmp === emp.id}
+                    className="min-h-[44px] px-2 text-blue-700 hover:text-blue-900 text-xs font-semibold mr-2"
+                  >
+                    This month {expandedEmp === emp.id ? '▴' : '▾'}
+                  </button>
+                  <button
                     onClick={(e) => handleDelete(e, emp)}
-                    className="text-red-600 hover:text-red-800 text-xs"
+                    className="min-h-[44px] px-2 text-red-600 hover:text-red-800 text-xs"
                   >
                     Remove
                   </button>
@@ -341,7 +359,7 @@ export default function EmployeeList() {
                                     <span className="text-gray-400 ml-1">({count} day{count !== 1 ? 's' : ''})</span>
                                     <div className="flex flex-wrap gap-1 mt-0.5">
                                       {dates.map(d => (
-                                        <span key={d} className="text-[9px] text-gray-500 bg-white px-1.5 py-0.5 rounded">
+                                        <span key={d} className="text-xs text-gray-500 bg-white px-1.5 py-0.5 rounded">
                                           {format(new Date(d + 'T00:00:00'), 'M/d')}
                                         </span>
                                       ))}
@@ -371,13 +389,6 @@ export default function EmployeeList() {
           </tbody>
         </table>
       </div>
-
-      {modalEmployee && (
-        <EmployeeModal
-          employee={modalEmployee}
-          onClose={() => setModalEmployee(null)}
-        />
-      )}
 
       {showAddForm && (
         <EmployeeForm
