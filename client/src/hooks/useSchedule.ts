@@ -1,7 +1,12 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { fetchSchedule, fetchWarnings, createAssignment, deleteAssignment, updateAssignment, swapAssignments, generateSchedule, checkPTOImpact } from '../api/schedules';
+import {
+  fetchSchedule, fetchWarnings, createAssignment, deleteAssignment, updateAssignment, swapAssignments,
+  checkPTOImpact, generateDraft, acceptDraft, fetchSettings,
+  type AssignmentPatch, type DraftRequest,
+} from '../api/schedules';
 import type { PTOImpact } from '../api/schedules';
 import { fetchShifts } from '../api/shifts';
+import { fetchMarkers, fetchPosts } from '../api/posts';
 
 export function useShifts() {
   return useQuery({ queryKey: ['shifts'], queryFn: fetchShifts });
@@ -23,47 +28,39 @@ export function useWarnings(month: string) {
   });
 }
 
-export function useCreateAssignment(month: string) {
+/** Refresh everything derived from a month's assignments. */
+function useInvalidateMonth(month: string) {
   const qc = useQueryClient();
-  return useMutation({
-    mutationFn: createAssignment,
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['schedule', month] });
-      qc.invalidateQueries({ queryKey: ['warnings', month] });
-    },
-  });
+  return () => {
+    qc.invalidateQueries({ queryKey: ['schedule', month] });
+    qc.invalidateQueries({ queryKey: ['warnings', month] });
+  };
+}
+
+export function useCreateAssignment(month: string) {
+  const invalidate = useInvalidateMonth(month);
+  return useMutation({ mutationFn: createAssignment, onSuccess: invalidate });
 }
 
 export function useDeleteAssignment(month: string) {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: deleteAssignment,
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['schedule', month] });
-      qc.invalidateQueries({ queryKey: ['warnings', month] });
-    },
-  });
+  const invalidate = useInvalidateMonth(month);
+  return useMutation({ mutationFn: deleteAssignment, onSuccess: invalidate });
 }
 
+/** PATCH an assignment: station (move), lock and/or activity. */
 export function useUpdateAssignment(month: string) {
-  const qc = useQueryClient();
+  const invalidate = useInvalidateMonth(month);
   return useMutation({
-    mutationFn: ({ id, station_id }: { id: number; station_id: number | null }) => updateAssignment(id, { station_id }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['schedule', month] });
-      qc.invalidateQueries({ queryKey: ['warnings', month] });
-    },
+    mutationFn: ({ id, ...patch }: { id: number } & AssignmentPatch) => updateAssignment(id, patch),
+    onSuccess: invalidate,
   });
 }
 
 export function useSwapAssignments(month: string) {
-  const qc = useQueryClient();
+  const invalidate = useInvalidateMonth(month);
   return useMutation({
     mutationFn: ({ a, b }: { a: number; b: number }) => swapAssignments(a, b),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['schedule', month] });
-      qc.invalidateQueries({ queryKey: ['warnings', month] });
-    },
+    onSuccess: invalidate,
   });
 }
 
@@ -76,13 +73,43 @@ export function usePTOImpact(employeeId: number, dates: string[]) {
   });
 }
 
-export function useGenerateSchedule(month: string) {
+// ─── v2.2: markers, posts, settings, drafts ───
+
+/** ATTEST / flag / holiday markers for the month (the server fills in defaults from settings). */
+export function useMarkers(month: string) {
+  return useQuery({ queryKey: ['markers', month], queryFn: () => fetchMarkers(month), enabled: !!month });
+}
+
+/** Posts for the month, newest first (the footer shows the latest's stamp and notes). */
+export function usePosts(month: string) {
+  return useQuery({ queryKey: ['posts', month], queryFn: () => fetchPosts(month), enabled: !!month });
+}
+
+export function useSettings() {
+  return useQuery({ queryKey: ['settings'], queryFn: fetchSettings, staleTime: 60_000 });
+}
+
+/** Dry-run generate. Keyed by the request, so the same settings reuse the same draft. */
+export function useDraft(req: DraftRequest | null, enabled: boolean) {
+  return useQuery({
+    queryKey: ['draft', req],
+    queryFn: () => generateDraft(req!),
+    enabled: enabled && !!req,
+    staleTime: Infinity,
+    gcTime: 0,
+    retry: false,
+  });
+}
+
+/** Accept a draft (same request, dryRun: false). Clears cached drafts for the month. */
+export function useAcceptDraft(month: string) {
   const qc = useQueryClient();
+  const invalidate = useInvalidateMonth(month);
   return useMutation({
-    mutationFn: ({ clear }: { clear: boolean }) => generateSchedule(month, clear),
+    mutationFn: (req: DraftRequest) => acceptDraft(req),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['schedule', month] });
-      qc.invalidateQueries({ queryKey: ['warnings', month] });
+      invalidate();
+      qc.removeQueries({ queryKey: ['draft'] });
     },
   });
 }

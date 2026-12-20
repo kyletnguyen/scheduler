@@ -1,4 +1,4 @@
-import type { ScheduleAssignment } from '../types';
+import type { AssignmentActivity, DraftResult, GenerateRequest, ScheduleAssignment, ScheduleSettings } from '../types';
 
 const BASE = '/api/schedule';
 
@@ -68,15 +68,23 @@ export async function deleteAssignments(ids: number[], concurrency = 6): Promise
   return removed;
 }
 
-export async function updateAssignment(id: number, data: { station_id: number | null }): Promise<ScheduleAssignment> {
+export interface AssignmentPatch {
+  station_id?: number | null;
+  locked?: boolean;
+  activity?: AssignmentActivity;
+}
+
+/** PATCH /api/schedule/:id — station, lock and/or activity. Errors keep the HTTP status. */
+export async function updateAssignment(id: number, data: AssignmentPatch): Promise<ScheduleAssignment> {
   const res = await fetch(`${BASE}/${id}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
   });
   if (!res.ok) {
-    const err = await res.json();
-    throw new Error(err.error || 'Failed to update assignment');
+    const err = await res.json().catch(() => ({}));
+    const message = typeof err?.error === 'string' ? err.error : 'Failed to update assignment';
+    throw new ApiError(message, res.status);
   }
   return res.json();
 }
@@ -130,4 +138,62 @@ export async function generateSchedule(month: string, clear: boolean): Promise<G
     throw new Error(err.error || 'Failed to generate schedule');
   }
   return res.json();
+}
+
+// ─── Generate & review (v2.2) ───
+
+export type DraftRequest = Omit<GenerateRequest, 'dryRun'>;
+
+/**
+ * POST /api/schedule/generate with dryRun: true. Writes nothing; returns the draft the
+ * generator would produce. Generation is deterministic, so accepting the draft means
+ * sending the same request again with dryRun: false (acceptDraft).
+ */
+export async function generateDraft(req: DraftRequest): Promise<DraftResult> {
+  const res = await fetch(`${BASE}/generate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...req, dryRun: true }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new ApiError(typeof body?.error === 'string' ? body.error : 'Failed to build the draft', res.status);
+  if (body?.dryRun !== true || !Array.isArray(body.assignments)) {
+    throw new ApiError('This server cannot preview drafts (no dryRun support).', 501);
+  }
+  return body as DraftResult;
+}
+
+/** Accept a draft: the same request as generateDraft, with dryRun: false (writes the month). */
+export async function acceptDraft(req: DraftRequest): Promise<GenerateResult> {
+  const res = await fetch(`${BASE}/generate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...req, dryRun: false }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new ApiError(typeof body?.error === 'string' ? body.error : 'Failed to generate schedule', res.status);
+  return body as GenerateResult;
+}
+
+/** Used when GET /api/settings is missing (older server) or leaves a key out. */
+export const DEFAULT_SETTINGS: ScheduleSettings = {
+  mlt_alone_weekend_hema_chem: 'allowed',
+  supervisor_weekend_rotation: 'every_nth',
+  attest_pattern: 'every_other_first_full',
+  holidays: ['01-01', '07-04', '12-25', 'memorial', 'labor', 'thanksgiving'],
+  week_start: 'sun',
+};
+
+/**
+ * GET /api/settings. `supported` is false on a server without the endpoint (404, or the
+ * SPA fallback's HTML) — the review page then won't send a dryRun request that an older
+ * server would treat as a real generate.
+ */
+export async function fetchSettings(): Promise<{ settings: ScheduleSettings; supported: boolean }> {
+  const res = await fetch('/api/settings');
+  if (res.status === 404) return { settings: DEFAULT_SETTINGS, supported: false };
+  if (!res.ok) throw new Error('Failed to load settings');
+  const body = await res.json().catch(() => null);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return { settings: DEFAULT_SETTINGS, supported: false };
+  return { settings: { ...DEFAULT_SETTINGS, ...body }, supported: true };
 }
