@@ -11,8 +11,10 @@ export const sectionCard = 'bg-white border border-[#e3e6ea] rounded-xl p-[18px]
 export const h1 = 'm-0 text-[32px] leading-[1.05] font-bold text-[#111418] tracking-tight';
 export const h2 = 'm-0 text-lg font-semibold text-[#111418]';
 export const muted = 'text-[#4a525d]';
-export const label = 'flex flex-col gap-1.5 text-[13px] font-semibold text-[#111418]';
+export const label = 'min-w-0 flex flex-col gap-1.5 text-[13px] font-semibold text-[#111418]';
 export const input = 'min-h-[44px] px-3 rounded-lg border border-[#c9ced6] bg-white text-base font-normal text-[#111418] focus:outline-none focus:ring-2 focus:ring-[#1f4fd6]';
+/** A field that fills its grid column without overflowing it. */
+export const inputFull = 'w-full min-w-0 box-border min-h-[44px] px-3 rounded-lg border border-[#c9ced6] bg-white text-base font-normal text-[#111418] focus:outline-none focus:ring-2 focus:ring-[#1f4fd6]';
 export const warnBox = 'text-[13px] text-[#7a4a00] bg-[#fff7e6] rounded-lg px-3 py-2.5';
 export const critBox = 'text-[13px] text-[#8a1f17] bg-[#fdecea] rounded-lg px-3 py-2.5';
 export const infoBox = 'text-[13px] text-[#3b4450] bg-[#f6f7f9] rounded-lg px-3 py-2.5';

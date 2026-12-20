@@ -65,16 +65,16 @@ export default function StationMixSection({ employee, role, stations, employees,
         </div>
       )}
 
-      <div className="grid gap-3 sm:grid-cols-2">
+      <div className="grid gap-3" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))' }}>
         {bench.map(s => {
           const st = getStationStyle(s);
           const value = pct(s.id);
           const on = value !== undefined;
           const mltBlocked = role === 'mlt' && s.require_cls === 0;
           return (
-            <div key={s.id} className={`flex items-center gap-2.5 border border-[#e3e6ea] rounded-lg px-2.5 py-2 ${on ? 'bg-white' : 'bg-[#f6f7f9]'}`}>
-              <span className="inline-flex items-center justify-center min-w-[32px] h-6 rounded text-xs font-bold" style={chipStyle(st)}>{st.code}</span>
-              <span className={`flex-1 font-semibold ${on ? '' : 'text-[#5b6470]'}`}>
+            <div key={s.id} className={`flex items-center gap-2.5 min-w-0 box-border border border-[#e3e6ea] rounded-lg px-2.5 py-2 ${on ? 'bg-white' : 'bg-[#f6f7f9]'}`}>
+              <span className="shrink-0 inline-flex items-center justify-center min-w-[32px] h-6 rounded text-xs font-bold" style={chipStyle(st)}>{st.code}</span>
+              <span className={`flex-auto min-w-0 [overflow-wrap:anywhere] font-semibold ${on ? '' : 'text-[#5b6470]'}`}>
                 {s.name}
                 {!on && <span className="block text-xs font-normal">{mltBlocked ? 'CLS only' : 'not qualified'}</span>}
               </span>
@@ -83,16 +83,16 @@ export default function StationMixSection({ employee, role, stations, employees,
                   <input
                     aria-label={`${s.name} percent`}
                     inputMode="numeric"
-                    className="w-16 min-h-[44px] text-right px-2 border border-[#c9ced6] rounded-md text-base bg-white"
+                    className="flex-[0_0_64px] w-16 box-border min-h-[44px] text-right px-2 border border-[#c9ced6] rounded-md text-base bg-white"
                     value={String(value)}
                     onChange={e => { const n = parsePercent(e.target.value); if (n !== null) onChange(setBenchPercent(mix, s.id, n)); }}
                   />
-                  <span className={muted}>%</span>
-                  <button type="button" className="min-h-[44px] min-w-[44px] rounded-md text-[#4a525d] hover:text-[#b42318]" aria-label={`Remove ${s.name}`}
+                  <span className={`shrink-0 ${muted}`}>%</span>
+                  <button type="button" className="shrink-0 min-h-[44px] min-w-[44px] rounded-md text-[#4a525d] hover:text-[#b42318]" aria-label={`Remove ${s.name}`}
                     onClick={() => onChange(toggleBenchStation(mix, s.id, order))}>✕</button>
                 </>
               ) : (
-                <button type="button" className={btnSecondary} disabled={mltBlocked} onClick={() => onChange(toggleBenchStation(mix, s.id, order))}>Add</button>
+                <button type="button" className={`shrink-0 ${btnSecondary}`} disabled={mltBlocked} onClick={() => onChange(toggleBenchStation(mix, s.id, order))}>Add</button>
               )}
             </div>
           );
@@ -102,19 +102,19 @@ export default function StationMixSection({ employee, role, stations, employees,
       <div className="flex flex-wrap gap-2 items-center">
         {mix.bench.length > 1 && <button type="button" className={btnSecondary} onClick={() => onChange(evenSplit(mix))}>Split evenly</button>}
         {desk && (role === 'admin' || mix.desk) && (
-          <div className="flex flex-wrap items-center gap-2.5 border border-[#e3e6ea] rounded-lg px-2.5 py-1.5 bg-white">
-            <span className="inline-flex items-center justify-center min-w-[32px] h-6 rounded text-xs font-bold" style={chipStyle(getStationStyle(desk))}>{getStationStyle(desk).code}</span>
+          <div className="flex flex-wrap items-center gap-2.5 min-w-0 max-w-full box-border border border-[#e3e6ea] rounded-lg px-2.5 py-1.5 bg-white">
+            <span className="shrink-0 inline-flex items-center justify-center min-w-[32px] h-6 rounded text-xs font-bold" style={chipStyle(getStationStyle(desk))}>{getStationStyle(desk).code}</span>
             <span className="font-semibold">Admin desk</span>
             {mix.desk ? (
               <>
                 <label className="flex items-center gap-1.5 text-[13px]">
                   Weight
-                  <input inputMode="numeric" className="w-16 min-h-[44px] text-right px-2 border border-[#c9ced6] rounded-md text-base"
+                  <input inputMode="numeric" className="flex-[0_0_64px] w-16 box-border min-h-[44px] text-right px-2 border border-[#c9ced6] rounded-md text-base"
                     value={String(mix.desk.weight)}
                     onChange={e => { const n = parsePercent(e.target.value); if (n !== null) onChange(setDesk(mix, { stationId: desk.id, weight: n })); }} />
                 </label>
                 <span className={`text-xs ${muted}`}>separate from the 100%</span>
-                <button type="button" className="min-h-[44px] min-w-[44px] rounded-md text-[#4a525d] hover:text-[#b42318]" aria-label="Remove Admin desk" onClick={() => onChange(setDesk(mix, null))}>✕</button>
+                <button type="button" className="shrink-0 min-h-[44px] min-w-[44px] rounded-md text-[#4a525d] hover:text-[#b42318]" aria-label="Remove Admin desk" onClick={() => onChange(setDesk(mix, null))}>✕</button>
               </>
             ) : (
               <button type="button" className={btnSecondary} onClick={() => onChange(setDesk(mix, { stationId: desk.id, weight: 50 }))}>Add desk days</button>
@@ -123,7 +123,7 @@ export default function StationMixSection({ employee, role, stations, employees,
         )}
       </div>
 
-      <div className="grid gap-3 sm:grid-cols-2 text-[13px]">
+      <div className="grid gap-3 text-[13px]" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))' }}>
         {actual && actual.benchDays > 0 ? (
           <div className={gap >= 10 ? critBox : infoBox}>
             <strong>{monthLabel} actual: {formatMix(actual.entries)}.</strong>

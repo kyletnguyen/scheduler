@@ -25,7 +25,7 @@ import StationMixSection from './profile/StationMixSection';
 import WeekendsSection from './profile/WeekendsSection';
 import LeaveSection, { type StagedLeave } from './profile/LeaveSection';
 import MonthStrip from './profile/MonthStrip';
-import { btnPrimary, btnSecondary, h2, input, label, muted, seg, segGroup, sectionCard, warnBox } from '../layout/styles';
+import { btnPrimary, btnSecondary, h2, inputFull, label, muted, seg, segGroup, sectionCard, warnBox } from '../layout/styles';
 
 const ROLE_LABEL: Record<Employee['role'], string> = { cls: 'CLS', mlt: 'MLT', admin: 'Supervisor' };
 const TYPE_LABEL: Record<Employee['employment_type'], string> = { 'full-time': 'Full-time', 'part-time': 'Part-time', 'per-diem': 'Per diem' };
@@ -209,25 +209,25 @@ function ProfileEditor({ employee, employees, stations, shifts, month, setMonth,
         {changes > 0 && problems.length > 0 && <p className="basis-full m-0 text-[13px] text-[#b42318] font-semibold">Can’t save yet: {problems.join(' ')}</p>}
       </header>
 
-      <div className="grid gap-5 px-8 py-6" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(420px, 1fr))' }}>
+      <div className="grid gap-5 px-8 py-6" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 420px), 1fr))' }}>
         <section className={sectionCard} aria-labelledby="details-heading">
           <h2 id="details-heading" className={h2}>Details</h2>
-          <div className="grid grid-cols-2 gap-3">
-            <label className={label}>Name<input className={input} value={details.name} onChange={e => set('name', e.target.value)} /></label>
+          <div className="grid gap-3" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 170px), 1fr))' }}>
+            <label className={label}>Name<input className={inputFull} value={details.name} onChange={e => set('name', e.target.value)} /></label>
             <label className={label}>Work email
-              <input type="email" className={`${input} ${isValidEmail(details.email) ? '' : 'border-[#b42318]'}`} value={details.email} placeholder="name@yourlab.example"
+              <input type="email" className={`${inputFull} ${isValidEmail(details.email) ? '' : 'border-[#b42318]'}`} value={details.email} placeholder="name@yourlab.example"
                 aria-invalid={!isValidEmail(details.email)} onChange={e => set('email', e.target.value)} />
             </label>
             <label className={label}>Employment
-              <select className={input} value={details.employment_type} onChange={e => set('employment_type', e.target.value as Details['employment_type'])}>
+              <select className={inputFull} value={details.employment_type} onChange={e => set('employment_type', e.target.value as Details['employment_type'])}>
                 <option value="full-time">Full-time</option><option value="part-time">Part-time</option><option value="per-diem">Per diem</option>
               </select>
             </label>
             <label className={label}>Target hours a week
-              <input inputMode="numeric" className={input} value={details.target_hours_week} onChange={e => set('target_hours_week', e.target.value.replace(/\D/g, '').slice(0, 2))} />
+              <input inputMode="numeric" className={inputFull} value={details.target_hours_week} onChange={e => set('target_hours_week', e.target.value.replace(/\D/g, '').slice(0, 2))} />
             </label>
             <label className={label}>Shift
-              <select className={input} value={details.default_shift} onChange={e => set('default_shift', e.target.value as DefaultShift)}>
+              <select className={inputFull} value={details.default_shift} onChange={e => set('default_shift', e.target.value as DefaultShift)}>
                 <option value="am">AM {shiftTimes('am', shifts)}</option><option value="pm">PM {shiftTimes('pm', shifts)}</option>
                 <option value="night">Night {shiftTimes('night', shifts)}</option><option value="floater">Floater (any shift)</option>
               </select>
