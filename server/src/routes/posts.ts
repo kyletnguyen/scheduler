@@ -11,6 +11,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import db from '../db/connection.js';
+import { effectiveMarkers } from '../services/settings.js';
 import {
   snapshotMonth, diffSnapshots, composeMessage, composeEml, renderPersonCard, employeeMonthFromSnapshot,
   isValidEmail, safeFileStem, escapeHtml, monthLabel, monthDates,
@@ -279,10 +280,12 @@ router.post('/:id/print-log', (req, res) => {
 
 // ─── Day markers ───
 
+// Stored markers win; a month with none gets ATTEST/holiday markers synthesized from the
+// settings (attest_pattern, holidays), returned with id null and synthesized: true.
 markersRouter.get('/', (req, res) => {
   const m = monthSchema.safeParse(req.query.month);
   if (!m.success) return bad(res, 'month must be YYYY-MM');
-  res.json(db.prepare('SELECT id, date, kind, label FROM day_markers WHERE substr(date, 1, 7) = ? ORDER BY date, kind').all(m.data));
+  res.json(effectiveMarkers(db, m.data));
 });
 
 const markersSchema = z.object({
@@ -312,7 +315,7 @@ markersRouter.put('/', (req, res) => {
     const ins = db.prepare('INSERT INTO day_markers (date, kind, label) VALUES (?, ?, ?)');
     for (const mk of markers) ins.run(mk.date, mk.kind, mk.label || null);
   })();
-  res.json(db.prepare('SELECT id, date, kind, label FROM day_markers WHERE substr(date, 1, 7) = ? ORDER BY date, kind').all(month));
+  res.json(effectiveMarkers(db, month));
 });
 
 export default router;
