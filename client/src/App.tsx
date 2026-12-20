@@ -7,6 +7,9 @@ import EmployeeList from './components/employees/EmployeeList';
 import StationList from './components/stations/StationList';
 import HelpPage from './components/help/HelpPage';
 import SendPage from './components/send/SendPage';
+import RulesPage from './components/rules/RulesPage';
+import EmployeeProfilePage from './components/employees/EmployeeProfilePage';
+import DayBoardPage from './components/day/DayBoardPage';
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -25,6 +28,9 @@ export default function App() {
             <Route path="/stations" element={<StationList />} />
             <Route path="/help" element={<HelpPage />} />
             <Route path="/send" element={<SendPage />} />
+            <Route path="/rules" element={<RulesPage />} />
+            <Route path="/employees/:id" element={<EmployeeProfilePage />} />
+            <Route path="/day/:date" element={<DayBoardPage />} />
           </Route>
         </Routes>
       </BrowserRouter>
