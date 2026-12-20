@@ -56,7 +56,7 @@ export default function StationMixSection({ employee, role, stations, employees,
             if (!s) return null;
             const st = getStationStyle(s);
             return (
-              <div key={e.stationId} style={{ width: `${Math.min(100, e.pct)}%`, ...chipStyle(st) }} className="flex items-center px-3 whitespace-nowrap overflow-hidden">
+              <div key={e.stationId} style={{ width: `${(e.pct / Math.max(100, check.total)) * 100}%`, ...chipStyle(st) }} className="flex items-center px-3 whitespace-nowrap overflow-hidden">
                 {e.pct >= 18 ? `${s.name.replace('/UA', '')} ${e.pct}%` : `${st.code} ${e.pct}%`}
               </div>
             );

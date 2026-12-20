@@ -39,6 +39,16 @@ export function stationCoverage(
     const seats = `${need.cls} CLS seat${need.cls === 1 ? '' : 's'}`;
     let supply: CoverageRow['supply'];
     let supplyText: string;
+    if (need.anyRole) {
+      // Point of Care style: one person of either role
+      const anyone = leads + mlt.length;
+      const want = `${need.total} ${need.total === 1 ? 'seat' : 'seats'} (CLS or MLT)`;
+      if (need.total === 0) { supply = 'ok'; supplyText = 'No minimum on this shift'; }
+      else if (anyone === 0) { supply = 'none'; supplyText = s.is_active === 0 ? 'Turn it on, then add it to people’s station mix on their profiles' : `Nobody has ${s.name} in their station mix yet — add it on profiles`; }
+      else if (anyone < need.total * 3) { supply = 'thin'; supplyText = `Thin · ${anyone} ${anyone === 1 ? 'person' : 'people'} for ${want}`; }
+      else { supply = 'ok'; supplyText = `OK · ${anyone} can take the ${want}`; }
+      return { stationId: s.id, cls, supervisors, mlt, supply, supplyText };
+    }
     if (need.cls === 0) { supply = 'ok'; supplyText = 'No CLS minimum on this shift'; }
     else if (leads === 0) { supply = 'none'; supplyText = `Nobody can take the ${seats}`; }
     else if (leads < need.cls * 3) { supply = 'thin'; supplyText = `Thin · ${leads} ${leads === 1 ? 'person' : 'people'} for ${seats} — expect supervisors to cover`; }
