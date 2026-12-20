@@ -130,7 +130,7 @@ export default function RosterTable(p: Props) {
               );
             })}
             <th scope="col" className="bg-[#fafbfc] text-left px-2 text-[12px] font-bold text-gray-700 border-y border-gray-300 border-l border-l-gray-300">
-              Station mix (actual · goal){p.draftMode ? <span className="block font-semibold text-[#163aa3]">in the draft</span> : null}
+              Station mix{p.draftMode ? <span className="block font-semibold text-[#163aa3]">in the draft</span> : null}
             </th>
           </tr>
           {/* Coverage band */}
@@ -279,7 +279,10 @@ const RosterRow = memo(function RosterRow({ row, focusDate, dragOver, onFocusCel
   );
 });
 
-/** Station mix tiles: the grid's colours, % of bench days, goal under each; off-goal tiles outlined red. */
+/**
+ * Station mix tiles: the grid's colours and the share of days at each station, nothing else.
+ * The goal, day counts and how far off the goal it is are in each tile's tooltip.
+ */
 function MixTileList({ tiles, getStationDisplay }: { tiles: MixTiles | null; getStationDisplay: (name: string) => StationDisplay }) {
   if (!tiles) return null;
   if (tiles.tiles.length === 0) {
@@ -290,18 +293,12 @@ function MixTileList({ tiles, getStationDisplay }: { tiles: MixTiles | null; get
       {tiles.tiles.map(t => {
         const sd = getStationDisplay(t.name);
         return (
-          <li key={t.station_id} title={t.title} className="flex flex-col items-start leading-none">
-            <span className="inline-flex items-center gap-1 whitespace-nowrap">
-              <span
-                className="inline-flex items-center h-[17px] px-1 rounded text-[12px] font-bold tabular-nums"
-                style={{ ...chipStyle({ bg: sd.bg, fg: sd.fg }), ...(t.off ? { boxShadow: `0 0 0 2px ${UI_COLORS.critical.fg}` } : {}) }}
-              >
-                {t.label}
-              </span>
-              {t.cue && <span className="text-[12px] font-bold tabular-nums" style={{ color: UI_COLORS.critical.fg }}>{t.cue}</span>}
-            </span>
-            <span className="text-[12px] leading-[15px] whitespace-nowrap tabular-nums" style={{ color: t.off ? UI_COLORS.critical.fg : '#3b4450', fontWeight: t.off ? 700 : 500 }}>
-              {t.sub}
+          <li key={t.station_id} title={t.title} className="leading-none">
+            <span
+              className="inline-flex items-center h-[18px] px-1 rounded text-[12px] font-bold tabular-nums whitespace-nowrap"
+              style={chipStyle({ bg: sd.bg, fg: sd.fg })}
+            >
+              {t.label}
             </span>
           </li>
         );

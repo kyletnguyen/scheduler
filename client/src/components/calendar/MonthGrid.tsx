@@ -3,7 +3,8 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { format, addMonths, subMonths } from 'date-fns';
 import toast from 'react-hot-toast';
-import { useSchedule, useShifts, useWarnings, useSwapAssignments, useMarkers, usePosts, useSettings } from '../../hooks/useSchedule';
+import { useSchedule, useShifts, useWarnings, useSwapAssignments, useMarkers, usePosts } from '../../hooks/useSchedule';
+import { useSettings } from '../../hooks/usePolicy';
 import { useEmployees } from '../../hooks/useEmployees';
 import { useTimeOff } from '../../hooks/useTimeOff';
 import { useStations, useUpdateStation } from '../../hooks/useStations';
@@ -77,8 +78,9 @@ export default function MonthGrid() {
   const { data: savedWarnings = [] } = useWarnings(month);
   const { data: stationsData = [] } = useStations();
   const { data: markers = [] } = useMarkers(month);
-  const { data: settingsData } = useSettings();
-  const mltAloneWeekend = settingsData?.settings.mlt_alone_weekend_hema_chem;
+  // One settings cache for every page (hooks/usePolicy): a flat { key: value } map
+  const settingsQ = useSettings();
+  const mltAloneWeekend = settingsQ.data?.mlt_alone_weekend_hema_chem;
   const { data: posts, isFetched: postsLoaded } = usePosts(month);
   const updateStation = useUpdateStation();
   const swapAssignments = useSwapAssignments(month);
@@ -89,7 +91,8 @@ export default function MonthGrid() {
   // The draft freezes other days per person when you edit one day, so it needs the staff list
   const { setPeople } = draft;
   useEffect(() => { setPeople(employees.map(e => e.id)); }, [employees, setPeople]);
-  const supported = settingsData ? settingsData.supported : true;
+  // An older server without /api/settings can't take a dryRun safely: no Auto-Generate preview there
+  const supported = !settingsQ.isError;
   const dates = useMemo(() => monthDates(month), [month]);
   const todayStr = format(new Date(), 'yyyy-MM-dd');
 

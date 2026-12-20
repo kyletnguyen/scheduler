@@ -1,4 +1,4 @@
-import type { AssignmentActivity, DraftResult, GenerateRequest, ScheduleAssignment, ScheduleSettings } from '../types';
+import type { AssignmentActivity, DraftResult, GenerateRequest, ScheduleAssignment } from '../types';
 
 const BASE = '/api/schedule';
 
@@ -175,25 +175,4 @@ export async function acceptDraft(req: DraftRequest): Promise<GenerateResult> {
   return body as GenerateResult;
 }
 
-/** Used when GET /api/settings is missing (older server) or leaves a key out. */
-export const DEFAULT_SETTINGS: ScheduleSettings = {
-  mlt_alone_weekend_hema_chem: 'allowed',
-  supervisor_weekend_rotation: 'every_nth',
-  attest_pattern: 'every_other_first_full',
-  holidays: ['01-01', '07-04', '12-25', 'memorial', 'labor', 'thanksgiving'],
-  week_start: 'sun',
-};
-
-/**
- * GET /api/settings. `supported` is false on a server without the endpoint (404, or the
- * SPA fallback's HTML) — the month view then won't send a dryRun request that an older
- * server would treat as a real generate.
- */
-export async function fetchSettings(): Promise<{ settings: ScheduleSettings; supported: boolean }> {
-  const res = await fetch('/api/settings');
-  if (res.status === 404) return { settings: DEFAULT_SETTINGS, supported: false };
-  if (!res.ok) throw new Error('Failed to load settings');
-  const body = await res.json().catch(() => null);
-  if (!body || typeof body !== 'object' || Array.isArray(body)) return { settings: DEFAULT_SETTINGS, supported: false };
-  return { settings: { ...DEFAULT_SETTINGS, ...body }, supported: true };
-}
+// Settings are loaded only through hooks/usePolicy (api/settings.ts): one shape per cache key.

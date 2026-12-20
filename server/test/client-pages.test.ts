@@ -10,6 +10,9 @@
  */
 import { describe, it, before } from 'node:test';
 import assert from 'node:assert/strict';
+import fsMod from 'node:fs';
+import pathMod from 'node:path';
+import { fileURLToPath as toPath } from 'node:url';
 import { createHarness, dow, monthDates, type Assignment, type Ctx, type Harness } from './harness.js';
 import type * as MixMod from '../../client/src/utils/stationMix.js';
 import type * as StripMod from '../../client/src/utils/weekendStrip.js';
@@ -531,5 +534,29 @@ describe('any-role stations (Point of Care) and policy helpers', () => {
     assert.ok(bb.cls.length + bb.supervisors.length > 0);
     const all = new Set(rows.flatMap(r => [...r.cls, ...r.supervisors, ...r.mlt]));
     for (const n of all) assert.ok(['am', 'floater'].includes(ctx.employees.find(e => e.name === n)!.default_shift), `${n} works AM`);
+  });
+});
+
+describe('app shell: shared cache and crash safety', () => {
+  // Two pages once cached GET /api/settings under the same key in different shapes; going back
+  // to the schedule after Rules, a profile, the day board or Stations crashed it to a white screen.
+  it('the settings cache is filled by exactly one function, in one place', () => {
+    const fs = fsMod, path = pathMod;
+    const here = path.dirname(toPath(import.meta.url));
+    const root = path.join(here, '..', '..', 'client', 'src');
+    const files: string[] = [];
+    const walk = (d: string) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (/\.(ts|tsx)$/.test(e.name)) files.push(p); } };
+    walk(root);
+    const owners = files.filter(f => /queryKey:\s*\['settings'\]\s*,\s*queryFn/.test(fs.readFileSync(f, 'utf8')));
+    assert.deepEqual(owners.map(f => path.relative(root, f).replace(/\\/g, '/')), ['hooks/usePolicy.ts']);
+    const fetchers = files.filter(f => /export (async )?(function|const) fetchSettings\b/.test(fs.readFileSync(f, 'utf8')));
+    assert.deepEqual(fetchers.map(f => path.relative(root, f).replace(/\\/g, '/')), ['api/settings.ts']);
+  });
+
+  it('every page is wrapped in an error boundary that resets on navigation', () => {
+    const fs = fsMod, path = pathMod;
+    const here = path.dirname(toPath(import.meta.url));
+    const shell = fs.readFileSync(path.join(here, '..', '..', 'client', 'src', 'components', 'layout', 'AppShell.tsx'), 'utf8');
+    assert.match(shell, /<ErrorBoundary resetKey=\{pathname\}>\s*<Outlet \/>\s*<\/ErrorBoundary>/);
   });
 });

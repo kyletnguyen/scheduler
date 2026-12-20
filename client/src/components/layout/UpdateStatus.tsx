@@ -1,11 +1,31 @@
 import { useState } from 'react';
 import { useUpdates, UPDATE_ACTION_LABEL } from '../../hooks/useUpdates';
+import { APP_VERSION, RELEASES_URL } from '../../appVersion';
 
 /** Sidebar footer: app version, update status and "Check for updates" (desktop app only). */
 export function UpdateStatus() {
   const { state, run, available } = useUpdates();
   const [busy, setBusy] = useState(false);
-  if (!available || !state) return null;
+  const heading = <div className="text-[12px] font-bold uppercase tracking-wide text-gray-400 mb-1">About &amp; updates</div>;
+
+  // Browser / dev server, or the desktop app before it reports: version + where to get updates
+  if (!available || !state) {
+    return (
+      <div className="px-3 py-2">
+        {heading}
+        <div className="text-sm text-gray-300">Version {APP_VERSION}</div>
+        <div className="text-xs text-gray-400 mt-0.5">
+          {available ? 'Checking for updates…' : 'Automatic updates run in the installed desktop app.'}
+        </div>
+        {!available && (
+          <a href={RELEASES_URL} target="_blank" rel="noreferrer"
+            className="mt-2 flex items-center justify-center w-full min-h-[44px] px-3 rounded text-sm font-semibold bg-gray-800 text-gray-100 hover:bg-gray-700">
+            Get the latest version
+          </a>
+        )}
+      </div>
+    );
+  }
 
   const onClick = async () => {
     setBusy(true);
@@ -15,6 +35,7 @@ export function UpdateStatus() {
 
   return (
     <div className={`px-3 py-2 rounded ${highlight ? 'bg-blue-900/60' : ''}`} aria-live="polite">
+      {heading}
       <div className={`text-sm ${highlight ? 'text-white font-semibold' : 'text-gray-300'}`}>{state.title}</div>
       {state.detail && <div className="text-xs text-gray-400 mt-0.5">{state.detail}</div>}
       {state.status === 'downloading' && state.percent != null && (

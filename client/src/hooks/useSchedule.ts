@@ -1,7 +1,7 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   fetchSchedule, fetchWarnings, createAssignment, deleteAssignment, updateAssignment, swapAssignments,
-  checkPTOImpact, fetchSettings,
+  checkPTOImpact,
   type AssignmentPatch,
 } from '../api/schedules';
 import type { PTOImpact } from '../api/schedules';
@@ -85,7 +85,4 @@ export function usePosts(month: string) {
   return useQuery({ queryKey: ['posts', month], queryFn: () => fetchPosts(month), enabled: !!month });
 }
 
-export function useSettings() {
-  return useQuery({ queryKey: ['settings'], queryFn: fetchSettings, staleTime: 60_000 });
-}
 
