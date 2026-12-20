@@ -3,7 +3,7 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { format, addMonths, subMonths } from 'date-fns';
 import toast from 'react-hot-toast';
-import { useSchedule, useShifts, useWarnings, useSwapAssignments, useMarkers, usePosts, useSettings } from '../../hooks/useSchedule';
+import { useSchedule, useShifts, useWarnings, useSwapAssignments, useMarkers, usePosts } from '../../hooks/useSchedule';
 import { useEmployees } from '../../hooks/useEmployees';
 import { useTimeOff } from '../../hooks/useTimeOff';
 import { useStations, useUpdateStation } from '../../hooks/useStations';
@@ -20,8 +20,8 @@ import HoursSummary from './HoursSummary';
 import { EmployeeDetailModal, LeaveConflictModal } from './SmallModals';
 import { buildRosterModel, LOA_SWATCH, SHIFT_CHIP } from './rosterModel';
 import { useGridEdits } from './useGridEdits';
-import { bucketWarnings, parseWarning, ptoConflictKeys } from '../../utils/warnings';
-import { coverageBand, type FixSuggestion } from '../../utils/coverage';
+import { bucketWarnings, parseWarning } from '../../utils/warnings';
+import { coverageBand, isFullDayLeave, leaveConflictKeys, type FixSuggestion } from '../../utils/coverage';
 import { buildIssueCards, fixText, type IssueCard } from '../../utils/issueCards';
 import {
   groupRoster, markerSlots, monthDates, gridKey, matchStationCode, stationForCode, keyboardCodes,
@@ -61,8 +61,6 @@ export default function MonthGrid() {
   const { data: stationsData = [] } = useStations();
   const { data: markers = [] } = useMarkers(month);
   const { data: posts, isFetched: postsLoaded } = usePosts(month);
-  const { data: settingsData } = useSettings();
-  const settings = settingsData?.settings;
   const updateStation = useUpdateStation();
   const swapAssignments = useSwapAssignments(month);
   const edits = useGridEdits(month);
@@ -113,12 +111,12 @@ export default function MonthGrid() {
 
   const slots = useMemo(() => markerSlots(dates, markers), [dates, markers]);
   const coverage = useMemo(() => coverageBand({
-    dates, stations: stationsData, assignments, people: employees, timeOff, shift: bandShift, shiftId: bandShiftRow?.id, settings,
-  }), [dates, stationsData, assignments, employees, timeOff, bandShift, bandShiftRow, settings]);
+    dates, stations: stationsData, assignments, people: employees, timeOff, shift: bandShift, shiftId: bandShiftRow?.id,
+  }), [dates, stationsData, assignments, employees, timeOff, bandShift, bandShiftRow]);
 
   const assignmentIndex = useMemo(() => new Map(assignments.map(a => [`${a.employee_id}|${a.date}`, a])), [assignments]);
   const timeOffIndex = useMemo(() => new Map(timeOff.map(t => [`${t.employee_id}|${t.date}`, t])), [timeOff]);
-  const leaveConflicts = useMemo(() => ptoConflictKeys(assignments, timeOff), [assignments, timeOff]);
+  const leaveConflicts = useMemo(() => leaveConflictKeys(assignments, timeOff), [assignments, timeOff]);
   const isLeaveConflict = useCallback((a: { employee_id: number; date: string }) => leaveConflicts.has(`${a.employee_id}-${a.date}`), [leaveConflicts]);
   const leaveName = (t?: TimeOffEntry) => (t?.leave_type ? LEAVE_LABEL[t.leave_type] ?? 'PTO' : 'PTO');
   const codeOfAssignment = useCallback((a: ScheduleAssignment) =>
@@ -131,7 +129,7 @@ export default function MonthGrid() {
     codeOf: name => getStationDisplay(name).code,
     coverage,
     fixContext: date => (bandShiftRow ? {
-      date, shift: bandShift, shiftId: bandShiftRow.id, stations: stationsData, assignments, people: employees, timeOff, settings,
+      date, shift: bandShift, shiftId: bandShiftRow.id, stations: stationsData, assignments, people: employees, timeOff,
     } : null),
     assignmentFor: (name, date) => {
       const e = employees.find(x => x.name === name);
@@ -143,7 +141,7 @@ export default function MonthGrid() {
       return e ? leaveName(timeOffIndex.get(`${e.id}|${date}`)) : null;
     },
     mix: mixRows,
-  }), [warnings, shiftFilter, stationsData, employees, getStationDisplay, coverage, bandShiftRow, bandShift, assignments, timeOff, settings, assignmentIndex, codeOfAssignment, timeOffIndex, mixRows]);
+  }), [warnings, shiftFilter, stationsData, employees, getStationDisplay, coverage, bandShiftRow, bandShift, assignments, timeOff, assignmentIndex, codeOfAssignment, timeOffIndex, mixRows]);
   const counts = useMemo(() => bucketWarnings(warnings, stationsData, shiftFilter, employees).counts, [warnings, stationsData, shiftFilter, employees]);
   const reviewCount = counts.warn + mixRows.filter(m => m.result.off).length;
   const latestPost = posts?.[0] ?? null;
@@ -185,7 +183,7 @@ export default function MonthGrid() {
     const t = timeOffIndex.get(`${emp.id}|${f.date}`);
     if (a && isLeaveConflict(a)) { setConflictModal({ assignment: a, employee: emp }); return; }
     if (a) { setActionsModal({ assignment: a, employee: emp }); return; }
-    if (t?.off_type === 'full') {
+    if (t && isFullDayLeave(t)) {
       toast(`${emp.name} is on ${leaveName(t)} ${formatDayLabel(f.date)}. Remove the time off on the Employees page to schedule them.`);
       return;
     }
@@ -220,7 +218,7 @@ export default function MonthGrid() {
       await edits.move(emp, a, station.id, `Moved ${emp.name} ${codeOfAssignment(a)}→${code} · ${day}`);
       return;
     }
-    if (t?.off_type === 'full') { toast.error(`${emp.name} is on ${leaveName(t)} ${day}.`); return; }
+    if (t && isFullDayLeave(t)) { toast.error(`${emp.name} is on ${leaveName(t)} ${day}.`); return; }
     const shift = homeShiftFor(emp, f.guest);
     if (!shift) return;
     const av = employeeAvailability(emp, f.date, timeOff, assignments, { stations: stationsData });

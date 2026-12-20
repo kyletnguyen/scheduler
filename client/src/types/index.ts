@@ -149,12 +149,24 @@ export interface TimeOffEntry {
   leave_type?: LeaveType;
 }
 
+/** GET /api/settings — lab policies (defaults filled in by the server). */
 export interface ScheduleSettings {
-  mlt_alone_weekend_hema_chem: boolean;
-  supervisor_weekend_rotation: unknown;
-  attest_pattern: unknown;
-  holidays: unknown;
-  week_start: string;
+  mlt_alone_weekend_hema_chem: 'allowed' | 'not_allowed';
+  supervisor_weekend_rotation: 'every_nth' | 'once_per_month';
+  attest_pattern: 'every_other_first_full' | 'none';
+  /** 'MM-DD' or 'memorial' | 'labor' | 'thanksgiving' */
+  holidays: string[];
+  week_start: 'sun';
+}
+
+/** v2.2 field on stations: 1 = the minimum counts people of either role (no MLT slot). */
+export interface Station {
+  any_role?: number;
+}
+
+/** v2.2: markers the server fills in from settings come back with id null. */
+export interface DayMarker {
+  synthesized?: boolean;
 }
 
 export interface GenerateRequest {

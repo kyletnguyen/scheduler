@@ -13,8 +13,8 @@ interface Props {
 
 const OPTIONS: { value: DraftMode; title: string; detail: string }[] = [
   { value: 'keep', title: 'Keep the schedule, fill gaps only', detail: 'Every existing assignment stays; only empty days are planned.' },
-  { value: 'from', title: 'Replace from a date', detail: 'Days before the date stay. Manual edits are kept.' },
-  { value: 'all', title: 'Replace the whole month', detail: 'Manual edits are replaced too.' },
+  { value: 'from', title: 'Replace from a date', detail: 'Days before the date stay as they are; from the date on, the month is rebuilt.' },
+  { value: 'all', title: 'Replace the whole month', detail: 'Every day is rebuilt, manual edits included.' },
 ];
 
 /** Draft settings: what to keep, and Rebuild. Locked cells and leave are always kept. */
@@ -59,12 +59,15 @@ export default function DraftSettingsForm({ form, monthStart, monthEnd, dirty, b
         )}
       </fieldset>
       <fieldset className="border-0 p-0 m-0 flex flex-col gap-1">
-        <legend className="text-[12px] font-bold text-gray-700 mb-1">Always kept</legend>
+        <legend className="text-[12px] font-bold text-gray-700 mb-1">Kept as they are</legend>
         <label className="flex gap-2.5 items-center min-h-[44px] text-[14px] text-gray-800">
           <input type="checkbox" checked readOnly disabled className="w-[22px] h-[22px]" /> Locked cells
         </label>
         <label className="flex gap-2.5 items-center min-h-[44px] text-[14px] text-gray-800">
-          <input type="checkbox" checked={form.mode !== 'all'} readOnly disabled className="w-[22px] h-[22px]" /> Manual edits{form.mode === 'all' ? ' (replaced)' : ''}
+          <input type="checkbox" checked={form.mode === 'keep'} readOnly disabled className="w-[22px] h-[22px]" /> Manual edits{form.mode === 'keep' ? '' : form.mode === 'from' ? ' (before the date only)' : ' (replaced)'}
+        </label>
+        <label className="flex gap-2.5 items-center min-h-[44px] text-[14px] text-gray-800">
+          <input type="checkbox" checked readOnly disabled className="w-[22px] h-[22px]" /> Training and orientation
         </label>
         <label className="flex gap-2.5 items-center min-h-[44px] text-[14px] text-gray-800">
           <input type="checkbox" checked readOnly disabled className="w-[22px] h-[22px]" /> PTO and leave

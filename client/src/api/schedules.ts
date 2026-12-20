@@ -177,10 +177,10 @@ export async function acceptDraft(req: DraftRequest): Promise<GenerateResult> {
 
 /** Used when GET /api/settings is missing (older server) or leaves a key out. */
 export const DEFAULT_SETTINGS: ScheduleSettings = {
-  mlt_alone_weekend_hema_chem: false,
-  supervisor_weekend_rotation: null,
-  attest_pattern: null,
-  holidays: [],
+  mlt_alone_weekend_hema_chem: 'allowed',
+  supervisor_weekend_rotation: 'every_nth',
+  attest_pattern: 'every_other_first_full',
+  holidays: ['01-01', '07-04', '12-25', 'memorial', 'labor', 'thanksgiving'],
   week_start: 'sun',
 };
 

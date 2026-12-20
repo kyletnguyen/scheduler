@@ -549,3 +549,32 @@ describe('draft diff vs the server dryRun summary', () => {
     assert.equal(d.summary.kept, body.summary.kept);
   });
 });
+
+// ─── v2.2 station / leave rules ───
+
+describe('coverage: any_role stations and leave types', () => {
+  it('an any_role station needs N people of either role, and an MLT alone is fine', () => {
+    const poc = { id: 99, name: 'Point of Care', require_cls: 1, any_role: 1, min_staff_am: 1, min_mlt: 0, is_active: 1 };
+    const mlt = ctx.employees.find(e => e.role === 'mlt')!;
+    const date = '2026-12-08';
+    const band = CV.coverageBand({
+      dates: [date], stations: [poc], people: ctx.employees, timeOff: [], shift: 'am',
+      assignments: [{ employee_id: mlt.id, date, shift_name: 'AM', station_id: 99 }],
+    });
+    assert.equal(band[0].needs.total, 1);
+    assert.equal(band[0].needs.breakdown, '1 CLS or MLT');
+    assert.deepEqual([band[0].cells[0].short, band[0].cells[0].mltAlone], [false, false]);
+    const empty = CV.coverageBand({ dates: [date], stations: [poc], people: ctx.employees, timeOff: [], shift: 'am', assignments: [] });
+    assert.equal(CV.coverageText(empty[0].cells[0]), '0/1');
+  });
+
+  it('sick, LOA and jury leave are full days even when off_type says custom', () => {
+    assert.equal(CV.isFullDayLeave({ off_type: 'custom', leave_type: 'sick' }), true);
+    assert.equal(CV.isFullDayLeave({ off_type: 'custom', leave_type: 'pto' }), false);
+    assert.equal(CV.isFullDayLeave({ off_type: 'full', leave_type: 'pto' }), true);
+    const inp = { codeOf: () => 'C', whereOf: () => 'Chemistry', monthScheduled: true };
+    assert.equal(MV.cellState('2026-12-08', undefined, { off_type: 'custom', leave_type: 'jury' }, inp).code, 'J');
+    const keys = CV.leaveConflictKeys([{ employee_id: 1, date: '2026-12-08' }], [{ employee_id: 1, date: '2026-12-08', off_type: 'custom', leave_type: 'loa' }]);
+    assert.ok(keys.has('1-2026-12-08'));
+  });
+});

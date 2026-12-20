@@ -7,12 +7,16 @@
  *   - need = CLS seats (min_staff_<shift>) + MLT slots (stationNeeds.ts)
  *   - short = fewer people than need ("2/3"); Hematology/UA and Chemistry minimums are
  *     weekday-only (the engine's weekend exemption)
- *   - ⚠ = the station has people but only MLTs (no CLS or supervisor)
- *   - people on full-day leave, and training / orientation shifts, don't count
+ *   - ⚠ = the station has people but only MLTs (no CLS or supervisor) — the engine flags
+ *     this on every AM day, weekends included ("(MLT) … with no CLS" / "… has no CLS assigned")
+ *   - any_role stations (e.g. Point of Care): the minimum counts either role, no MLT slot,
+ *     and an MLT alone is fine
+ *   - people on full-day leave (any leave type but partial PTO), and training /
+ *     orientation shifts, don't count
  *
  * Pure: no React / DOM imports (tested from server/test/client-monthview.test.ts).
  */
-import { stationNeeds, type StationNeeds, type StationNeedsInput } from './stationNeeds';
+import { stationNeeds as baseNeeds, type StationNeeds, type StationNeedsInput } from './stationNeeds';
 import { employeeAvailability, stationEligibility, type AvailabilityEmployee, type StationInfo } from './availability';
 
 const dow = (date: string) => {
@@ -26,6 +30,7 @@ export interface CoverageStation extends StationNeedsInput {
   name: string;
   abbr?: string | null;
   is_active?: number;
+  any_role?: number | null;
 }
 
 export interface CoverageAssignment {
@@ -40,8 +45,27 @@ export interface CoverageAssignment {
 }
 
 export interface CoveragePerson { id: number; role: string }
-export interface CoverageTimeOff { employee_id: number; date: string; off_type: string }
-export interface CoverageSettings { mlt_alone_weekend_hema_chem?: boolean }
+export interface CoverageTimeOff { employee_id: number; date: string; off_type: string; leave_type?: string | null }
+
+/** Full-day absence: off_type 'full', or any leave type other than PTO (sick, LOA, jury are always full days). */
+export const isFullDayLeave = (t: { off_type: string; leave_type?: string | null }) =>
+  t.off_type === 'full' || (t.leave_type != null && t.leave_type !== 'pto');
+
+/** Keys "employeeId-date" of assignments on a full day of leave (not coverage anywhere). */
+export function leaveConflictKeys(assignments: { employee_id: number; date: string }[], timeOff: CoverageTimeOff[]): Set<string> {
+  const full = new Set(timeOff.filter(isFullDayLeave).map(t => `${t.employee_id}-${t.date}`));
+  return new Set(assignments.map(a => `${a.employee_id}-${a.date}`).filter(k => full.has(k)));
+}
+
+const isAnyRole = (s: { any_role?: number | null }) => s.any_role === 1;
+
+/** stationNeeds with any_role stations: the minimum is people of either role, no MLT slot. */
+export function stationNeeds(station: CoverageStation, shift: string): StationNeeds {
+  const n = baseNeeds(station, shift);
+  if (!isAnyRole(station)) return n;
+  const breakdown = `${n.cls} CLS or MLT`;
+  return { cls: 0, mlt: 0, total: n.cls, breakdown, label: `${n.cls} (${breakdown})` };
+}
 
 /** Supervisors' desk — not a bench station (the engine skips it by name). */
 export const isAdminDesk = (s: { name: string }) => s.name === 'Admin';
@@ -87,7 +111,6 @@ export interface CoverageInput {
   shift: string;
   /** Matches assignments by id when given, else by shift_name. */
   shiftId?: number;
-  settings?: CoverageSettings;
 }
 
 /** Does this assignment count as coverage? (works the shift, not on full-day leave, not training) */
@@ -105,7 +128,7 @@ export function benchStations<S extends CoverageStation>(stations: S[]): S[] {
 /** The coverage band for one shift. */
 export function coverageBand(inp: CoverageInput): CoverageRow[] {
   const role = new Map(inp.people.map(p => [p.id, p.role]));
-  const fullLeave = new Set(inp.timeOff.filter(t => t.off_type === 'full').map(t => `${t.employee_id}-${t.date}`));
+  const fullLeave = new Set(inp.timeOff.filter(isFullDayLeave).map(t => `${t.employee_id}-${t.date}`));
   const counted = inp.assignments.filter(a => countsAsCoverage(a, inp.shift, fullLeave, inp.shiftId));
   const byKey = new Map<string, CoverageAssignment[]>();
   for (const a of counted) {
@@ -123,11 +146,10 @@ export function coverageBand(inp: CoverageInput): CoverageRow[] {
       const cls = here.filter(a => isClsRole(role.get(a.employee_id))).length;
       const mlt = here.filter(a => role.get(a.employee_id) === 'mlt').length;
       const exempt = wkOnly && weekend(date);
-      const mltOkAlone = exempt && !!inp.settings?.mlt_alone_weekend_hema_chem;
       return {
         date, station_id: station.id, have: here.length, need: needs.total, cls, mlt, exempt,
         short: !exempt && here.length < needs.total,
-        mltAlone: here.length > 0 && cls === 0 && mlt > 0 && !mltOkAlone,
+        mltAlone: here.length > 0 && cls === 0 && mlt > 0 && !isAnyRole(station),
         people: here.map(a => a.employee_id),
       };
     });
@@ -175,7 +197,6 @@ export interface FixContext {
   assignments: CoverageAssignment[];
   people: FixPerson[];
   timeOff: (CoverageTimeOff & { start_time?: string | null; end_time?: string | null })[];
-  settings?: CoverageSettings;
 }
 
 export type FixProblem = { station_id: number; kind: 'short' | 'mlt-alone' };
@@ -186,7 +207,7 @@ interface DayState {
 }
 
 function dayState(ctx: FixContext): DayState {
-  const fullLeave = new Set(ctx.timeOff.filter(t => t.off_type === 'full').map(t => `${t.employee_id}-${t.date}`));
+  const fullLeave = new Set(ctx.timeOff.filter(isFullDayLeave).map(t => `${t.employee_id}-${t.date}`));
   const at = new Map<number, CoverageAssignment[]>();
   const working = new Set<number>();
   for (const a of ctx.assignments) {
@@ -205,8 +226,7 @@ function stationOk(station: CoverageStation, ids: number[], ctx: FixContext, rol
   const exempt = weekdayOnly(station) && weekend(ctx.date);
   if (!exempt && ids.length < stationNeeds(station, ctx.shift).total) return false;
   const cls = ids.filter(id => isClsRole(role.get(id))).length;
-  const mltOkAlone = exempt && !!ctx.settings?.mlt_alone_weekend_hema_chem;
-  return !(ids.length > 0 && cls === 0 && !mltOkAlone);
+  return !(ids.length > 0 && cls === 0 && !isAnyRole(station));
 }
 
 /**

@@ -51,7 +51,7 @@ export default function ReviewPage() {
   const { data: shifts = [] } = useShifts();
   const { data: settingsData, isFetched: settingsLoaded } = useSettings();
   const supported = settingsData?.supported ?? false;
-  const weekStart = settingsData?.settings.week_start === 'mon' ? 1 : 0;
+  const weekStart = (settingsData?.settings.week_start as string | undefined) === 'mon' ? 1 : 0;
 
   const [filter, setFilterState] = useState<ShiftFilter>(() => {
     const s = localStorage.getItem(FILTER_STORAGE_KEY);
@@ -203,7 +203,7 @@ export default function ReviewPage() {
                     of {shiftCount} {shiftLabel === 'all' ? '' : `${shiftLabel} `}shifts change in this draft ({pctChange}%)
                   </div>
                   <div className="text-[13px] text-gray-700">
-                    {s.added} added · {s.changed} moved · {s.removed} removed · {s.kept} kept as they were (locked, manual, or before the date){draft.isFetching ? ' · rebuilding…' : ''}
+                    {s.added} added · {s.changed} moved · {s.removed} removed · {s.kept} kept as they were (locked, training, or not being replaced){draft.isFetching ? ' · rebuilding…' : ''}
                   </div>
                 </div>
                 <label className="flex gap-2 items-center min-h-[44px] font-semibold text-[14px] cursor-pointer">

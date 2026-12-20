@@ -198,7 +198,8 @@ export function cellState(date: string, a: CellAssignment | undefined, t: CellTi
   const manual = !!a && a.source === 'manual';
   const flags = { locked, manual };
   const extra = `${locked ? ' · locked' : ''}${manual ? ' · edited by hand' : ''}`;
-  if (t && t.off_type === 'full') {
+  // Every leave type but PTO is a full day; PTO can be partial (off_type 'custom').
+  if (t && (t.off_type === 'full' || (t.leave_type != null && t.leave_type !== 'pto'))) {
     const lt = t.leave_type && LEAVE_CODE[t.leave_type] ? t.leave_type : 'pto';
     const leaveCode = LEAVE_CODE[lt];
     if (a) {
