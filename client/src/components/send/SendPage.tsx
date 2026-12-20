@@ -1,6 +1,7 @@
 import { useMemo, useState, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { format } from 'date-fns';
+import { Link } from 'react-router-dom';
 import toast from 'react-hot-toast';
 import {
   createDrafts, createPost, fetchMarkers, fetchPostStatus, fetchPosts, fetchPreview, fetchRecipients,
@@ -346,6 +347,40 @@ function MarkersEditor({ month, initial }: { month: string; initial: DayMarker[]
   );
 }
 
+// ─── Step indicator: Check → Post → Recipients → Send ───
+
+type StepState = 'done' | 'now' | 'next';
+interface Step { n: number; label: string; state: StepState }
+
+/** Where the month is in the flow (derived only; the panels below work as before). */
+function sendSteps(status: PostStatus | undefined, post: SchedulePost | null, recipients: PostRecipient[]): Step[] {
+  const posted = !!status?.latest;
+  const changed = (status?.changedSinceLatest.length ?? 0) > 0;
+  const sentAll = !!post && recipients.length > 0 && recipients.every(r => r.lastSent && r.lastSent.version >= post.version);
+  const states: StepState[] = !posted ? ['now', 'next', 'next', 'next']
+    : changed ? ['done', 'now', 'next', 'next']
+    : sentAll ? ['done', 'done', 'done', 'done']
+    : ['done', 'done', 'now', 'next'];
+  return ['Check', 'Post', 'Recipients', 'Send and log'].map((label, i) => ({ n: i + 1, label, state: states[i] }));
+}
+
+function StepIndicator({ steps }: { steps: Step[] }) {
+  return (
+    <ol className="ml-auto flex flex-wrap gap-1.5 list-none m-0 p-0" aria-label="Steps">
+      {steps.map(s => (
+        <li key={s.n} aria-current={s.state === 'now' ? 'step' : undefined}
+          className={`flex items-center gap-2 min-h-[40px] px-3 rounded-full text-sm font-semibold ${s.state === 'now' ? 'bg-[#eef2fd] text-[#163aa3]' : 'bg-[#f6f7f9] text-[#3b4450]'}`}>
+          <span aria-hidden className={`inline-flex items-center justify-center w-[22px] h-[22px] rounded-full text-xs ${s.state === 'done' ? 'bg-[#1d6b3a] text-white' : s.state === 'now' ? 'bg-[#1f4fd6] text-white' : 'bg-[#d5d9df] text-[#111418]'}`}>
+            {s.state === 'done' ? '✓' : s.n}
+          </span>
+          {s.label}
+          <span className="sr-only">{s.state === 'done' ? ' (done)' : s.state === 'now' ? ' (current step)' : ''}</span>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
 // ─── Page ───
 
 export default function SendPage() {
@@ -371,10 +406,23 @@ export default function SendPage() {
   const recipientList = recipients.data ?? [];
   const checked = checkedState && checkedState.postId === post?.id ? checkedState.ids : new Set(recipientList.map(r => r.id));
 
+  const steps = sendSteps(status.data, post, recipientList);
+
   return (
     <div className="max-w-[1400px] mx-auto">
+      <div className="flex flex-wrap items-center gap-4 mb-3">
+        <Link to={`/?month=${month}`} className="inline-flex items-center min-h-[44px] font-semibold text-[#1f4fd6]">← Schedule</Link>
+        <h1 className="text-[32px] leading-tight font-bold text-gray-900">Post and send · {format(new Date(month + '-01T00:00:00'), 'MMMM yyyy')}</h1>
+        <StepIndicator steps={steps} />
+      </div>
       <div className="flex flex-wrap items-end gap-4 mb-4">
-        <h1 className="text-2xl font-bold text-gray-900 mr-auto">Post &amp; send</h1>
+        <p className="text-sm text-gray-600 mr-auto">
+          {steps[0].state === 'now'
+            ? <>Check the month first: the <Link to={`/rules?month=${month}`} className="font-semibold text-[#1f4fd6] underline">Rules</Link> checklist and the month view’s warnings. Then post.</>
+            : steps[1].state === 'now' ? 'The schedule changed since the last post. Post a new version so changed people are re-sent.'
+            : steps[2].state === 'now' ? 'Posted. Choose recipients, then create drafts or print pages.'
+            : 'Everyone has the latest version.'}
+        </p>
         <div>
           <label htmlFor="send-month" className={labelCls}>Month</label>
           <input id="send-month" type="month" className={inputCls} value={month}
