@@ -8,6 +8,9 @@ const timeOffSchema = z.object({
   employee_id: z.number().int().positive(),
   dates: z.array(z.string().regex(/^\d{4}-\d{2}-\d{2}$/)).min(1),
   off_type: z.enum(['full', 'custom']).default('full'),
+  // pto (default) | sick | loa | jury. Every leave type is a full-day absence for
+  // scheduling (only PTO can be partial); PTO, sick and jury count toward weekly hours, LOA not.
+  leave_type: z.enum(['pto', 'sick', 'loa', 'jury']).default('pto'),
   start_time: z.string().regex(/^\d{2}:\d{2}$/).optional(),
   end_time: z.string().regex(/^\d{2}:\d{2}$/).optional(),
   reason: z.string().optional(),
@@ -39,15 +42,19 @@ router.post('/', (req, res) => {
     return res.status(400).json({ error: parsed.error.flatten() });
   }
 
-  const { employee_id, dates, off_type, start_time, end_time, reason } = parsed.data;
+  const { employee_id, dates, start_time, end_time, reason, leave_type } = parsed.data;
+  if (leave_type !== 'pto' && parsed.data.off_type === 'custom') {
+    return res.status(400).json({ error: `${leave_type} is a full-day absence — only PTO can be a partial day` });
+  }
+  const off_type = parsed.data.off_type;
 
   const insert = db.prepare(
-    'INSERT OR REPLACE INTO time_off (employee_id, date, off_type, start_time, end_time, reason) VALUES (?, ?, ?, ?, ?, ?)'
+    'INSERT OR REPLACE INTO time_off (employee_id, date, off_type, start_time, end_time, reason, leave_type) VALUES (?, ?, ?, ?, ?, ?, ?)'
   );
 
   const insertMany = db.transaction((dates: string[]) => {
     for (const date of dates) {
-      insert.run(employee_id, date, off_type, start_time ?? null, end_time ?? null, reason ?? null);
+      insert.run(employee_id, date, off_type, start_time ?? null, end_time ?? null, reason ?? null, leave_type);
     }
   });
 

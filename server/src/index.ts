@@ -12,6 +12,7 @@ import schedulesRouter from './routes/schedules.js';
 import timeOffRouter from './routes/timeOff.js';
 import stationsRouter from './routes/stations.js';
 import postsRouter, { markersRouter } from './routes/posts.js';
+import settingsRouter from './routes/settings.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -52,6 +53,7 @@ app.use('/api/time-off', timeOffRouter);
 app.use('/api/stations', stationsRouter);
 app.use('/api/posts', postsRouter);
 app.use('/api/markers', markersRouter);
+app.use('/api/settings', settingsRouter);
 
 // Reset DB from seed file — uses SQLite backup so the connection stays alive
 app.post('/api/reset-seed', (_req, res) => {
@@ -88,6 +90,11 @@ app.post('/api/reset-seed', (_req, res) => {
       });
       insertAll();
     }
+
+    // Stations added by later migrations aren't in the seed: put them back (inactive)
+    db.prepare(`INSERT OR IGNORE INTO stations
+      (name, abbr, color, is_active, require_cls, any_role, min_staff, min_cls, min_mlt, max_staff, min_staff_am, min_staff_pm, min_staff_night)
+      VALUES ('Point of Care', 'POC', '#ffffff', 0, 1, 1, 1, 0, 0, 1, 1, 0, 0)`).run();
 
     db.exec('PRAGMA foreign_keys = ON');
     seedDb.close();

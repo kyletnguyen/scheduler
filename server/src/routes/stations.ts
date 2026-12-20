@@ -14,11 +14,16 @@ const stationSchema = z.object({
   require_cls: z.number().int().min(0).max(1).optional(),
   color: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
   abbr: z.string().min(1).max(4).optional(),
+  // 1 = the minimum counts people of either role (one-person CLS-or-MLT station, e.g. POC)
+  any_role: z.number().int().min(0).max(1).optional(),
+  // 0/1: turn a station off or (back) on, e.g. Point of Care, which ships inactive
+  is_active: z.number().int().min(0).max(1).optional(),
 });
 
-// List all active stations
-router.get('/', (_req, res) => {
-  const stations = db.prepare('SELECT * FROM stations WHERE is_active = 1 ORDER BY name').all();
+// List active stations (?all=1 also lists inactive ones, e.g. to turn Point of Care on)
+router.get('/', (req, res) => {
+  const all = req.query.all === '1' || req.query.all === 'true';
+  const stations = db.prepare(`SELECT * FROM stations ${all ? '' : 'WHERE is_active = 1'} ORDER BY name`).all();
   res.json(stations);
 });
 
@@ -82,8 +87,18 @@ router.put('/:id', (req, res) => {
     setClauses.push('abbr = ?');
     values.push(parsed.data.abbr);
   }
+  if (parsed.data.any_role !== undefined) {
+    setClauses.push('any_role = ?');
+    values.push(parsed.data.any_role);
+  }
+  if (parsed.data.is_active !== undefined) {
+    setClauses.push('is_active = ?');
+    values.push(parsed.data.is_active);
+  }
   values.push(req.params.id);
-  const result = db.prepare(`UPDATE stations SET ${setClauses.join(', ')} WHERE id = ? AND is_active = 1`).run(...values);
+  // An inactive station can only be updated together with is_active (i.e. turned back on)
+  const activeOnly = parsed.data.is_active === undefined ? ' AND is_active = 1' : '';
+  const result = db.prepare(`UPDATE stations SET ${setClauses.join(', ')} WHERE id = ?${activeOnly}`).run(...values);
   if (result.changes === 0) {
     return res.status(404).json({ error: 'Station not found' });
   }
