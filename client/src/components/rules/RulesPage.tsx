@@ -3,10 +3,11 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { format } from 'date-fns';
 import toast from 'react-hot-toast';
 import { useRules } from '../../hooks/usePolicy';
+import { useSchedule } from '../../hooks/useSchedule';
 import { isNotFound } from '../../api/http';
 import {
   CONFIRMED_STORAGE_KEY, ENFORCEMENT_HINT, policyValueText, ENFORCEMENT_LABEL, checklistText, groupRules, monthTitle, parseConfirmed,
-  rulesSummary, serializeConfirmed, statusText, toggleConfirmed, violationDate, violationHref,
+  rulesSummary, serializeConfirmed, statusText, toggleConfirmed, violationDate, violationHref, visibleRules,
 } from '../../utils/rulesChecklist';
 import type { SchedulingRule } from '../../types';
 import PolicySettingsPanel from './PolicySettingsPanel';
@@ -108,7 +109,12 @@ export default function RulesPage() {
     try { localStorage.setItem(CONFIRMED_STORAGE_KEY, serializeConfirmed(next)); } catch { /* private mode */ }
   };
 
-  const data = rules.data;
+  const { data: monthRows = [] } = useSchedule(month);
+  const hasTraining = monthRows.some(a => a.activity != null && a.activity !== 'work');
+  const data = useMemo(
+    () => (rules.data ? { ...rules.data, rules: visibleRules(rules.data.rules, hasTraining) } : undefined),
+    [rules.data, hasTraining],
+  );
   const groups = useMemo(() => groupRules(data?.rules ?? []), [data]);
   const summary = rulesSummary(data?.rules ?? [], confirmed);
 
