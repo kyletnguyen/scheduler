@@ -560,3 +560,45 @@ describe('app shell: shared cache and crash safety', () => {
     assert.match(shell, /<ErrorBoundary resetKey=\{pathname\}>\s*<Outlet \/>\s*<\/ErrorBoundary>/);
   });
 });
+
+describe('Stations & codes: lab policies and holidays (replaces the Rules page)', () => {
+  let P: typeof import('../../client/src/utils/policy.js');
+  before(async () => { P = await import('../../client/src/utils/policy.js'); });
+
+  it('holiday names read as on the card', () => {
+    assert.deepEqual(P.holidayName('12-24'), { name: 'Dec 24' });
+    assert.deepEqual(P.holidayName('labor'), { name: 'Labor Day', sub: '1st Mon in Sep' });
+    assert.deepEqual(P.holidayName('thanksgiving'), { name: 'Thanksgiving', sub: '4th Thu in Nov' });
+  });
+
+  it('month + day become an every-year date, clamped to the month (Feb allows 29)', () => {
+    assert.equal(P.holidayValue(12, 24), '12-24');
+    assert.equal(P.holidayValue(2, 31), '02-29');
+    assert.equal(P.holidayValue(4, 31), '04-30');
+    assert.equal(P.daysInHolidayMonth(2), 29);
+  });
+
+  it('supervisor rotation helper uses the real supervisor count', () => {
+    assert.equal(P.rotationHelper(4), 'With 4 supervisors, each works every 4th weekend.');
+    assert.equal(P.rotationHelper(2), 'With 2 supervisors, each works every 2nd weekend.');
+    assert.equal(P.rotationHelper(3), 'With 3 supervisors, each works every 3rd weekend.');
+    assert.equal(P.rotationHelper(1), 'Each one works every few weekends, in order.');
+    assert.equal(P.ordinal(11), '11th');
+    assert.equal(P.ordinal(22), '22nd');
+  });
+
+  it('Help states each lab choice as its current setting', () => {
+    assert.match(P.policySentence('mlt_alone_weekend_hema_chem', 'allowed')!, /may work .* alone/);
+    assert.match(P.policySentence('mlt_alone_weekend_hema_chem', 'not_allowed')!, /always works with a CLS/);
+    assert.match(P.policySentence('supervisor_weekend_rotation', 'once_per_month')!, /at most one weekend a month/);
+    assert.equal(P.policySentence('holidays', []), null);
+  });
+
+  it('the Rules page is gone: no sidebar entry, /rules redirects to Stations & codes', () => {
+    const here = pathMod.dirname(toPath(import.meta.url));
+    const src = (...p: string[]) => fsMod.readFileSync(pathMod.join(here, '..', '..', 'client', 'src', ...p), 'utf8');
+    assert.doesNotMatch(src('components', 'layout', 'Sidebar.tsx'), /'\/rules'/);
+    assert.match(src('App.tsx'), /path="\/rules" element=\{<Navigate to="\/stations" replace \/>\}/);
+    assert.equal(fsMod.existsSync(pathMod.join(here, '..', '..', 'client', 'src', 'components', 'rules', 'RulesPage.tsx')), false);
+  });
+});

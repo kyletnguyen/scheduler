@@ -70,21 +70,15 @@ function MarkerEditor({ month, initial, onDone }: { month: string; initial: DayM
   );
 }
 
-export default function CodesAndMarkers({ month, setMonth }: { month: string; setMonth: (m: string) => void }) {
-  const markers = useQuery({ queryKey: ['markers', month], queryFn: () => fetchMarkers(month) });
-  const [editing, setEditing] = useState(false);
-  const list = markers.data ?? [];
-  const flags = list.filter(m => m.kind === 'flag');
-  const holidays = list.filter(m => m.kind === 'holiday');
-
+/** Leave codes used on the schedule (read-only). */
+export function LeaveCodesCard({ className = '' }: { className?: string }) {
   const codes = [
     ...LEAVE_TYPES.map(l => ({ code: l.code, label: l.label, rule: l.rule, swatch: l.swatch, dashed: false })),
     { code: 'OFF', label: 'Scheduled day off', rule: 'full and part-time only', swatch: PALETTE.off, dashed: false },
   ];
 
   return (
-    <div className="grid gap-4" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))' }}>
-      <section className={`${card} p-4`} aria-labelledby="codes-heading">
+      <section className={`${card} p-4 ${className}`} aria-labelledby="codes-heading">
         <h2 id="codes-heading" className={`${h2} mb-3`}>Leave codes</h2>
         <ul className="m-0 p-0 list-none flex flex-col gap-2">
           {codes.map(c => (
@@ -98,8 +92,18 @@ export default function CodesAndMarkers({ month, setMonth }: { month: string; se
         </ul>
         <p className={`m-0 mt-3 text-[13px] ${muted}`}>Leave is added on each person’s profile.</p>
       </section>
+  );
+}
 
-      <section className={`${card} p-4`} aria-labelledby="markers-heading">
+/** ATTEST / flag / holiday markers for one month: the defaults from the settings, editable per month. */
+export function CalendarMarkersCard({ month, setMonth, className = '' }: { month: string; setMonth: (m: string) => void; className?: string }) {
+  const markers = useQuery({ queryKey: ['markers', month], queryFn: () => fetchMarkers(month) });
+  const [editing, setEditing] = useState(false);
+  const list = markers.data ?? [];
+  const flags = list.filter(m => m.kind === 'flag');
+  const holidays = list.filter(m => m.kind === 'holiday');
+  return (
+      <section className={`${card} p-4 scroll-mt-4 ${className}`} aria-labelledby="markers-heading" id="calendar-markers">
         <div className="flex flex-wrap items-end justify-between gap-2 mb-3">
           <h2 id="markers-heading" className={h2}>Calendar markers</h2>
           <label className="flex flex-col gap-1 text-[13px] font-semibold">
@@ -124,8 +128,7 @@ export default function CodesAndMarkers({ month, setMonth }: { month: string; se
           </div>
         )}
         {markers.data && editing && <MarkerEditor key={`${month}-${markers.dataUpdatedAt}`} month={month} initial={markers.data} onDone={() => setEditing(false)} />}
-        <p className={`m-0 mt-3 text-[13px] ${muted}`}>Markers print above the date row and appear in the legend only when used. ATTEST and holiday defaults come from the policy on the Rules page.</p>
+        <p className={`m-0 mt-3 text-[13px] ${muted}`}>Markers print above the date row. ATTEST weekends and holidays start from the settings above; edit a single month here.</p>
       </section>
-    </div>
   );
 }

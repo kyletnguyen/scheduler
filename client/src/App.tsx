@@ -7,7 +7,6 @@ import EmployeeList from './components/employees/EmployeeList';
 import StationList from './components/stations/StationList';
 import HelpPage from './components/help/HelpPage';
 import SendPage from './components/send/SendPage';
-import RulesPage from './components/rules/RulesPage';
 import EmployeeProfilePage from './components/employees/EmployeeProfilePage';
 import DayBoardPage from './components/day/DayBoardPage';
 
@@ -36,7 +35,8 @@ export default function App() {
             <Route path="/help" element={<HelpPage />} />
             <Route path="/send" element={<SendPage />} />
             <Route path="/review" element={<ReviewRedirect />} />
-            <Route path="/rules" element={<RulesPage />} />
+            {/* The Rules page is gone: policies live on Stations & codes, the rule list in Help */}
+            <Route path="/rules" element={<Navigate to="/stations" replace />} />
             <Route path="/employees/:id" element={<EmployeeProfilePage />} />
             <Route path="/day/:date" element={<DayBoardPage />} />
           </Route>

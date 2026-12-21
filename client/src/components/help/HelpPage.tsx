@@ -1,4 +1,5 @@
 import { useState, useMemo } from 'react';
+import RulesList from './RulesList';
 
 /* ── Section registry ── */
 interface HelpSection { id: string; title: string; tags: string; render: () => React.ReactNode }
@@ -21,6 +22,10 @@ const SECTIONS: HelpSection[] = [
         'Review warnings, make manual adjustments, export to PDF.',
       ]} />
     </>,
+  },
+
+  { id: 'scheduling-rules', title: 'Scheduling rules', tags: 'rules policy cls mlt weekend supervisor pto alternating micro holiday attest stations codes',
+    render: () => <RulesList />,
   },
 
   // ────────────────────────────────────────────

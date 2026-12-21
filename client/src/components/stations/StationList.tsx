@@ -1,5 +1,5 @@
-import { Fragment, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Fragment, useEffect, useState } from 'react';
+import { useLocation, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { format } from 'date-fns';
 import toast from 'react-hot-toast';
@@ -11,7 +11,8 @@ import { fetchStations } from '../../api/stations';
 import { stationNeeds } from '../../utils/stationNeeds';
 import { stationCoverage, type CoverageRow } from '../../utils/stationCoverage';
 import { chipStyle, getStationStyle, isAdminStation } from '../../utils/stationStyles';
-import CodesAndMarkers from './CodesAndMarkers';
+import { CalendarMarkersCard, LeaveCodesCard } from './CodesAndMarkers';
+import { HolidaysCard, WeekendStaffingCard } from './LabPolicies';
 import { btnPrimary, btnSecondary, h1, input, label, muted } from '../layout/styles';
 
 const ORDER = ['HM', 'CH', 'MC', 'BB'];
@@ -55,6 +56,13 @@ function Cover({ row }: { row?: CoverageRow }) {
 export default function StationList() {
   const qc = useQueryClient();
   const [params, setParams] = useSearchParams();
+  // Links such as Help → "Lab choice" open /stations#weekend-staffing: scroll to that card
+  const { hash } = useLocation();
+  useEffect(() => {
+    if (!hash) return;
+    const t = setTimeout(() => document.getElementById(decodeURIComponent(hash.slice(1)))?.scrollIntoView({ block: 'start' }), 150);
+    return () => clearTimeout(t);
+  }, [hash]);
   const month = /^\d{4}-\d{2}$/.test(params.get('month') ?? '') ? params.get('month')! : format(new Date(), 'yyyy-MM');
   // ?all=1 lists inactive stations too (v2.2); an older server ignores it and lists active ones only.
   const all = useQuery({ queryKey: ['stations', 'all'], queryFn: () => fetchAllStations().catch(() => fetchStations() as Promise<StationRow[]>) });
@@ -122,7 +130,7 @@ export default function StationList() {
       <header className="flex flex-wrap items-end gap-4">
         <div className="mr-auto">
           <h1 className={h1}>Stations and codes</h1>
-          <p className={`m-0 mt-1 ${muted}`}>AM requirements, who can cover them, and the codes printed on the roster.</p>
+          <p className={`m-0 mt-1 ${muted}`}>AM requirements, who can cover them, the weekend choices Auto-Generate follows, and the marks printed on the roster.</p>
         </div>
         <form className="flex flex-wrap items-end gap-2" onSubmit={e => { e.preventDefault(); add(); }}>
           <label className={label}>New station<input className={input} value={newName} onChange={e => setNewName(e.target.value)} placeholder="e.g. Coagulation" /></label>
@@ -249,10 +257,23 @@ export default function StationList() {
       </div>
       <p className={`m-0 text-[13px] ${muted}`}>
         {active.length} active station{active.length === 1 ? '' : 's'}. “Who can cover” lists AM and floater staff the server would let you place there.
-        Weekends: Hematology/UA and Chemistry share one person between them{mltAlone ? ', and an MLT may work it alone' : ', who must be paired with a CLS'} (set on the Rules page).
+        {mltAlone
+          ? <> On weekends Hematology/UA and Chemistry share one person; right now that can be an MLT working alone (see <a href="#weekend-staffing" className="font-semibold text-[#1f4fd6] underline">Weekend staffing</a>).</>
+          : <> On weekends Hematology/UA and Chemistry share one person, paired with a CLS (see <a href="#weekend-staffing" className="font-semibold text-[#1f4fd6] underline">Weekend staffing</a>).</>}
       </p>
 
-      <CodesAndMarkers month={month} setMonth={m => setParams({ month: m }, { replace: true })} />
+      {/* Two columns: what Auto-Generate follows + leave codes | labels on the sheet + this month's markers.
+          One column below 1040px, in the order Weekend staffing, Holidays, Leave codes, Calendar markers. */}
+      <div className="grid gap-4 items-start min-[1040px]:grid-cols-2">
+        <div className="contents min-[1040px]:flex min-[1040px]:flex-col min-[1040px]:gap-4">
+          <WeekendStaffingCard className="order-1 min-[1040px]:order-none" />
+          <LeaveCodesCard className="order-3 min-[1040px]:order-none" />
+        </div>
+        <div className="contents min-[1040px]:flex min-[1040px]:flex-col min-[1040px]:gap-4">
+          <HolidaysCard className="order-2 min-[1040px]:order-none" />
+          <CalendarMarkersCard className="order-4 min-[1040px]:order-none" month={month} setMonth={m => setParams({ month: m }, { replace: true })} />
+        </div>
+      </div>
     </div>
   );
 }

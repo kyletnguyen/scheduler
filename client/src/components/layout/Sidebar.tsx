@@ -7,7 +7,6 @@ const links = [
   { to: '/', label: 'Schedule' },
   { to: '/employees', label: 'Employees' },
   { to: '/stations', label: 'Stations & codes' },
-  { to: '/rules', label: 'Rules' },
   { to: '/send', label: 'Post & send' },
   { to: '/help', label: 'Help & Guide' },
 ];

@@ -418,7 +418,7 @@ export default function SendPage() {
       <div className="flex flex-wrap items-end gap-4 mb-4">
         <p className="text-sm text-gray-600 mr-auto">
           {steps[0].state === 'now'
-            ? <>Check the month first: the <Link to={`/rules?month=${month}`} className="font-semibold text-[#1f4fd6] underline">Rules</Link> checklist and the month view’s warnings. Then post.</>
+            ? <>Check the month first: the <Link to={`/?month=${month}`} className="font-semibold text-[#1f4fd6] underline">Schedule</Link> page’s Issues. Then post.</>
             : steps[1].state === 'now' ? 'The schedule changed since the last post. Post a new version so changed people are re-sent.'
             : steps[2].state === 'now' ? 'Posted. Choose recipients, then create drafts or print pages.'
             : 'Everyone has the latest version.'}
